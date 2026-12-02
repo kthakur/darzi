@@ -127,10 +127,9 @@ Clone Resume Matcher next to the data root and check out the pinned commit.
 Start its backend and its frontend on this computer.
 
 Give darzi its own Resume Matcher data folder: `data_dir`, for example
-`.rm-data` in the data root. Darzi keeps one scratch record there and
-overwrites it for each render. Do not use the data folder that holds your own
-Resume Matcher résumés: darzi refuses a data folder with a record that it did
-not make.
+`.rm-data` in the data root. Darzi keeps one scratch record there and overwrites
+it for each render. Do not use the data folder that holds your own Resume
+Matcher résumés: darzi refuses a data folder with a record that it did not make.
 
 ### 5. LibreOffice
 
@@ -210,6 +209,7 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
 | `facts fill-plan` | Prints the only data that a form fill can use |
 | `facts submitted` | Records that you submitted the application |
 | `facts status` | Lists all runs |
+| `facts commit-run` | Commits one run folder, and only that folder, with git |
 | `facts doctor` | Checks the set-up |
 | `facts workflow` | Prints the steps for the agent (`facts workflow apply`) |
 

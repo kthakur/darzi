@@ -35,6 +35,7 @@ SPEC_COMMANDS = {
     "status",
     "doctor",
     "workflow",
+    "commit-run",
 }
 
 
