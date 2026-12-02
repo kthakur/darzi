@@ -62,6 +62,7 @@ from darzi.runs.approve import (
     sign_problem,
     unreviewable,
 )
+from darzi.runs.commit import CommitFailed, commit_run
 from darzi.runs.finalize import (
     Refused,
     RoundTripFailed,
@@ -203,6 +204,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="record that the owner submitted the application",
     )
     submitted_cmd.add_argument("run", type=Path, help="a finalized run folder")
+    commit_cmd = sub.add_parser(
+        "commit-run",
+        parents=[common],
+        help="commit the files of one run folder, and only those, with git",
+    )
+    commit_cmd.add_argument("run", type=Path, help="a run folder")
+    commit_cmd.add_argument(
+        "-m", dest="message", default=None, help="the commit message"
+    )
     doctor_cmd = sub.add_parser(
         "doctor",
         parents=[common],
@@ -256,6 +266,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fill_plan(args.run, args.repo, args.json)
     if command == "submitted":
         return _submitted(args.run, args.repo, args.json)
+    if command == "commit-run":
+        return _commit_run(args.run, args.repo, args.message, args.json)
     if command == "doctor":
         return _doctor(args.repo, args.offline, args.json)
     if command == "workflow":
@@ -682,6 +694,34 @@ def _submitted(run: Path, repo_arg: Path | None, as_json: bool) -> int:
     else:
         _write_line(
             f"facts submitted: {run} has the status submitted ({result['submitted']})."
+        )
+    return 0
+
+
+def _commit_run(
+    run: Path, repo_arg: Path | None, message: str | None, as_json: bool
+) -> int:
+    try:
+        repo = find_repo(repo_arg)
+        result = commit_run(repo, run, message)
+    except InputError as exc:
+        print(_line(f"facts commit-run: {exc}"), file=sys.stderr)
+        return 1 if isinstance(exc, CommitFailed) else 2
+    if as_json:
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "command": "commit-run",
+            "run": result.run,
+            "commit": result.commit,
+            "files": result.files,
+        }
+        _write_json(data, indent=None)
+    elif result.commit is None:
+        _write_line(f"facts commit-run: {result.run}: no change to commit.")
+    else:
+        _write_line(
+            f"facts commit-run: {result.run}: commit {result.commit[:12]}, "
+            f"{len(result.files)} files."
         )
     return 0
 

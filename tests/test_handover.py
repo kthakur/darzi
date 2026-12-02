@@ -233,10 +233,14 @@ def test_no_environment_variable_reaches_the_gates() -> None:
         for path in SRC.rglob("*.py")
         if reads.search(path.read_text("utf-8"))
     }
-    # Only the copy of the environment for the ssh-keygen call (spec section 7).
-    assert found == {"runs/signing.py": 1}
+    # Only the copy of the environment for the ssh-keygen call (spec section 7),
+    # and the copy without GIT_* variables for the git calls of commit-run (W-15).
+    assert found == {"runs/signing.py": 1, "runs/commit.py": 1}
     text = (SRC / "runs" / "signing.py").read_text("utf-8")
     assert "env = dict(os.environ)" in text
+    text = (SRC / "runs" / "commit.py").read_text("utf-8")
+    assert 'if not k.startswith("GIT_")' in text
+    assert "approve" not in text and "sign_environment" not in text
 
 
 def test_the_flag_is_the_only_caller_of_the_hand_over_gate() -> None:

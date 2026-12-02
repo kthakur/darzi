@@ -723,8 +723,9 @@ def test_export_refuses_a_changed_selection(
 
 
 def test_src_reads_the_environment_only_for_the_ssh_keygen_calls() -> None:
-    # os.environ is read in one place only: sign_environment(). Only the verify
-    # call and the sign call use it.
+    # os.environ is read in two places only: sign_environment(), which only the
+    # verify call and the sign call use, and git_env() of commit-run (W-15),
+    # which only the git calls use. Neither reaches a signature or a gate.
     word = re.compile(r"os\.environ|environb|getenv|putenv|sign_environment\(\)")
     found = [
         f"{py.relative_to(SRC)}: {line.strip()}"
@@ -732,7 +733,11 @@ def test_src_reads_the_environment_only_for_the_ssh_keygen_calls() -> None:
         for line in py.read_text(encoding="utf-8").splitlines()
         if word.search(line)
     ]
-    assert len(found) == 4, found
+    assert len(found) == 5, found
+    assert found.pop(0) == (
+        "runs/commit.py: return {k: v for k, v in os.environ.items() "
+        'if not k.startswith("GIT_")}'
+    )
     assert found[0] == "runs/signing.py: env=sign_environment(),"
     assert found[1] == "runs/signing.py: def sign_environment() -> dict[str, str]:"
     assert found[2] == "runs/signing.py: env = dict(os.environ)"

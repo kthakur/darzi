@@ -231,6 +231,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts status` | Lists all runs: date, company, role, type, status | New |
 | `facts doctor` | Checks the renderer, LibreOffice, the signer key and its fingerprint | Changed |
 | `facts workflow apply` | Prints `workflows/apply.md` | New |
+| `facts commit-run RUN [-m MSG]` | Makes one git commit on the current branch that holds only the files of `RUN`. Refuses (exit code 2, no commit, no change to the git index) a data root that is not the top folder of a git work tree, a run folder that is not a real `applications/<run>` folder with no link, a held run lock, a merge, rebase, cherry-pick or revert in progress, a staged or changed tracked path outside `RUN` (both names of a rename count), and each path named `answers.yaml`. Exit code 1 and no commit for an error of `facts validate`, or, when `manifest.json` exists, a file whose hash is not its manifest hash or another entry in `out/`. No change in `RUN`: exit code 0 and no commit. It does not push, does not open a pull request and does not change the branch. | New (W-15) |
 
 Removed: `facts rm`. Not in this build: `facts next`, `facts suggest`.
 
@@ -322,6 +323,9 @@ hand-over manifest.
 | `out/` | PDF, Word résumé, Word cover letter | `finalize` |
 
 - Status values: `new`, `finalized`, `submitted`.
+- A data root in git commits a run folder with `facts commit-run RUN`, after
+  `new-run`, after `finalize` and after `submitted`. The commit holds only the
+  files of the run folder, `out/` included.
 - `finalize` writes the status `finalized` in `run.yaml` after it writes `manifest.json`.
 - The résumé JSON format does not change. It is the Resume Matcher `ResumeData`
   shape that `export.py` writes today. Keep the loader in `check.py`
@@ -509,6 +513,7 @@ order. Each one leaves `main` with passing CI.
 | W-12 | Fit analysis: `facts/fit.py`, the requirements schema, `facts fit` | The tests of section 14 pass. A quote that is not in `job.md` is an error. The workflow has step 2. |
 | W-13 | Hand-over path: `finalize --handover`, the `signed` field, the refusal in `fill-plan`, `[handover] copy_to` | A synthetic run with no approval gets three files and a manifest with `"signed": false`. `fill-plan` refuses it. The workflow has the hand-over path. |
 | W-14 | Release | Tag `v0.2.0`. CI passes on the tag. |
+| W-15 | `runs/commit.py`, `facts commit-run`, the commit steps of the apply workflow | A synthetic run in a temporary git repo commits with only its files. Each refusal of section 6 has a test, and after each one the git index and the work tree are the same as before. `GIT_*` variables in the environment do not change which repo gets the commit. |
 
 The apply workflow. W-11 writes it with no step 2 and no hand-over path. W-12
 adds step 2. W-13 adds the hand-over path.
@@ -539,6 +544,13 @@ Hand-over path:
 10. The agent gives the owner the three files and the apply link. If
     `[handover] copy_to` is set, the files are also in that folder.
 11. The owner applies by hand. When the owner says so: `facts submitted RUN`.
+
+W-15 adds the commits. When the data root is a git repo, the agent runs
+`facts commit-run RUN` after step 1, after `finalize` (step 10 of the desktop
+path, step 9 of the hand-over path) and after `submitted`. Then it runs
+`git push` when the owner wants the run on the remote. A refusal of
+`commit-run` stops the agent: it tells the owner the line and does not commit
+by hand.
 
 ## 12. Not in this build
 

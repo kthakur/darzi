@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+- New command `facts commit-run RUN [-m MSG]` (W-15). In a data root that is a
+  git repo, it commits the files of one run folder, and only those, on the
+  current branch. It refuses other staged or changed work, each file named
+  `answers.yaml`, a data root that is not the top folder of its repo, and a
+  merge or rebase in progress. It runs the checks of `facts validate` and, for
+  a finalized run, the manifest hashes before the commit. It does not push.
+  The apply workflow runs it after `new-run`, `finalize` and `submitted`.
+
 ## 0.2.1 (25 November 2026)
 
 A safer fetch of a job page, and clearer messages. No check rule, hash or file
