@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## 0.2.2 (3 December 2026)
+
+One new command. No check rule, hash or file format changes.
 
 - New command `facts commit-run RUN [-m MSG]` (W-15). In a data root that is a
   git repo, it commits the files of one run folder, and only those, on the
@@ -9,6 +11,8 @@
   merge or rebase in progress. It runs the checks of `facts validate` and, for
   a finalized run, the manifest hashes before the commit. It does not push.
   The apply workflow runs it after `new-run`, `finalize` and `submitted`.
+- `commit-run` starts git by the fixed path `/usr/bin/git`, with each `GIT_*`
+  variable removed from its environment.
 
 ## 0.2.1 (25 November 2026)
 
