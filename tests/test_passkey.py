@@ -644,9 +644,17 @@ def test_the_uv_rule_reads_no_setting_and_no_environment() -> None:
     for word in ("settings", "Approval", "environ", "getenv", "os.", "config"):
         assert word not in source, word
     assert list(inspect.signature(signing._uv_problem).parameters) == ["sig_data"]  # pyright: ignore[reportPrivateUsage]
+    # The rule runs for each signature that ssh-keygen accepts, with no condition:
+    # `verify_signature()` runs it, and `_verify()` calls `verify_signature()`
+    # for each record, with no condition.
+    check = inspect.getsource(signing.verify_signature)
+    assert "    problem = _uv_problem(sig_data)\n" in check
+    assert "settings" not in check and "environ" not in check
     verify = inspect.getsource(signing._verify)  # pyright: ignore[reportPrivateUsage]
-    # The rule runs for each signature that ssh-keygen accepts, with no condition.
-    assert "    problem = _uv_problem(sig_data)\n" in verify
+    call = (
+        "    checked = verify_signature(allowed, signer, namespace, sig_data, data)\n"
+    )
+    assert call in verify
 
 
 def test_passkey_module_reads_no_environment_and_starts_no_program() -> None:

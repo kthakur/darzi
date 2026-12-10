@@ -300,6 +300,30 @@ def _uv_problem(sig_data: bytes) -> str:
     return ""
 
 
+BAD_SIGNATURE = "the signature is not valid"
+
+
+def verify_signature(
+    allowed: Path, signer: str, namespace: str, sig_data: bytes, data: bytes
+) -> Verdict:
+    """Check the signature `sig_data` of the bytes `data`, as `verify_approval()` does.
+
+    `ssh-keygen -Y verify` runs with the `allowed_signers` file `allowed`, the
+    signer and the namespace, on a private copy of `sig_data`. Then the UV rule
+    reads the same bytes: a security-key or passkey signature must have the
+    user verification flag; no setting changes this rule. The verdict says
+    only that the signature is good; it checks no claim of a record. The
+    reason of a bad signature is BAD_SIGNATURE.
+    """
+    good, fingerprint = _verify_copy(allowed, signer, namespace, sig_data, data)
+    if not good:
+        return _no(BAD_SIGNATURE)
+    problem = _uv_problem(sig_data)
+    if problem:
+        return _no(problem)
+    return Verdict(True, "", fingerprint)
+
+
 def _claims_problem(
     record: Any, kind: str, target: str, signer: str, current_hash: str
 ) -> str:
@@ -422,12 +446,11 @@ def _verify(
     sig_data = _read_limited(sig, MAX_SIG)
     if sig_data is None:
         return _no(f"{sig.name} is absent, cannot be read, or is too large")
-    good, fingerprint = _verify_copy(allowed, signer, namespace, sig_data, data)
-    if not good:
-        return _no(f"the signature {sig.name} is not valid for {record.name}")
-    problem = _uv_problem(sig_data)
-    if problem:
-        return _no(problem)
+    checked = verify_signature(allowed, signer, namespace, sig_data, data)
+    if not checked.approved:
+        if checked.reason == BAD_SIGNATURE:
+            return _no(f"the signature {sig.name} is not valid for {record.name}")
+        return checked
     try:
         parsed: Any = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError):
@@ -435,7 +458,7 @@ def _verify(
     problem = _claims_problem(parsed, kind, target, signer, current_hash)
     if problem:
         return _no(problem)
-    return Verdict(True, "", fingerprint)
+    return Verdict(True, "", checked.fingerprint)
 
 
 def key_path(settings: Approval) -> Path | None:

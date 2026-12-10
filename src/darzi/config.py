@@ -2,8 +2,8 @@
 
 This module reads only `<data root>/facts.toml`. It reads no environment
 variable. Each work item adds the section that it needs: `[owner]` (W-4),
-`[approval]` (W-5), `[render]` (W-6), `[form]` (W-9), `[fit]` (W-12) and
-`[handover]` (W-13).
+`[approval]` (W-5), `[render]` (W-6), `[form]` (W-9), `[fit]` (W-12),
+`[handover]` (W-13) and `[approval.passkey]` (W-17.3).
 """
 
 import math
@@ -19,6 +19,7 @@ import httpx
 
 from darzi.facts.repo import InputError
 from darzi.paths import is_file
+from darzi.runs.passkey import b64url_decode, check_rp_id
 
 FACTS_TOML = "facts.toml"
 DEFAULT_OWNER = "the owner"
@@ -40,6 +41,31 @@ class Approval:
     namespace: str | None = None
     allowed_signers: str | None = None
     key: str | None = None
+
+
+# The keys of [approval.passkey] (design 2026-12-05, section 5.1).
+PASSKEY_KEYS = ("rp_id", "port", "credential_id")
+# A port above the system ports. darzi listens on 127.0.0.1 only.
+PORT_MIN = 1024
+PORT_MAX = 65535
+# The length of a WebAuthn credential id, in bytes.
+CREDENTIAL_ID_MIN = 16
+CREDENTIAL_ID_MAX = 1023
+
+
+@dataclass(frozen=True)
+class PasskeySettings:
+    """The `[approval.passkey]` settings.
+
+    `rp_id` is the HTTPS host name of the approval page; the passkey is bound
+    to it. `port` is the local port; darzi listens on 127.0.0.1 only.
+    `credential_id` is the base64url id of the passkey (None before the
+    enrollment).
+    """
+
+    rp_id: str
+    port: int
+    credential_id: str | None = None
 
 
 # The keys of [render.resume_matcher] (docs/SPEC.md section 5). Each is a text.
@@ -127,6 +153,8 @@ class Config:
     """The settings of one data root.
 
     `render` is None without `[render]`, and `form` is None without `[form]`.
+    `passkey` is None without `[approval.passkey]`: then the passkey path is
+    off.
     """
 
     owner_name: str = DEFAULT_OWNER
@@ -135,6 +163,7 @@ class Config:
     form: FormSettings | None = None
     fit: FitSettings = FitSettings()
     handover: HandoverSettings = HandoverSettings()
+    passkey: PasskeySettings | None = None
 
 
 # One label of an ASCII host name (RFC 1123): letters, digits and hyphens.
@@ -199,7 +228,8 @@ def load_config(repo: Path) -> Config:
     1, or a `yellow` above `green`, raises InputError. An absent `[handover]`
     table, an absent `copy_to` or `copy_to = ""` means: not set; a `[handover]`
     that is not a table, or a `copy_to` that is not a text or holds only
-    spaces, raises InputError.
+    spaces, raises InputError. An absent `[approval.passkey]` table gives
+    None; a table with a bad or unknown key raises InputError.
     """
     path = repo / FACTS_TOML
     try:
@@ -228,6 +258,7 @@ def load_config(repo: Path) -> Config:
         form=_form(path, data),
         fit=_fit(path, data),
         handover=_handover(path, data),
+        passkey=_passkey(path, data),
     )
 
 
@@ -378,3 +409,75 @@ def _handover(path: Path, data: dict[str, Any]) -> HandoverSettings:
             "for no copy. Fix the copy_to."
         )
     return HandoverSettings(copy_to=value)
+
+
+def _passkey(path: Path, data: dict[str, Any]) -> PasskeySettings | None:
+    """Return the `[approval.passkey]` settings, or None when the table is absent.
+
+    No environment variable and no flag sets or replaces a key.
+    """
+    approval: Any = data.get("approval")
+    if not isinstance(approval, dict):
+        return None  # `_approval()` refuses an [approval] that is not a table.
+    section: Any = approval.get("passkey")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise InputError(
+            f"{path}: approval.passkey must be a table. Write it as [approval.passkey]."
+        )
+    unknown = sorted(str(k) for k in section if k not in PASSKEY_KEYS)
+    if unknown:
+        raise InputError(
+            f"{path}: [approval.passkey] has the unknown key {unknown[0]}. "
+            f"Use only {', '.join(PASSKEY_KEYS)}."
+        )
+    return PasskeySettings(
+        rp_id=_rp_id(path, section.get("rp_id")),
+        port=_port(path, section.get("port")),
+        credential_id=_credential_id(path, section.get("credential_id")),
+    )
+
+
+def _rp_id(path: Path, value: Any) -> str:
+    fix = (
+        f"{path}: [approval.passkey] rp_id must be the lower-case host name of "
+        'the approval page, for example "approve.example.com", with no scheme, '
+        "port or path. Fix the rp_id."
+    )
+    if not isinstance(value, str) or host_name(value) != value:
+        raise InputError(fix)
+    try:
+        check_rp_id(value)
+    except ValueError as exc:
+        raise InputError(fix) from exc
+    if len(value.split(".")) < 2:
+        raise InputError(fix)
+    return value
+
+
+def _port(path: Path, value: Any) -> int:
+    if type(value) is not int or not PORT_MIN <= value <= PORT_MAX:
+        raise InputError(
+            f"{path}: [approval.passkey] port must be a whole number from "
+            f"{PORT_MIN} to {PORT_MAX}, for example 8765. Fix the port."
+        )
+    return value
+
+
+def _credential_id(path: Path, value: Any) -> str | None:
+    if value is None:
+        return None
+    fix = (
+        f"{path}: [approval.passkey] credential_id must be the base64url text "
+        "(no padding) that facts passkey enroll printed. Fix the credential_id."
+    )
+    if not isinstance(value, str):
+        raise InputError(fix)
+    try:
+        size = len(b64url_decode(value))
+    except ValueError as exc:
+        raise InputError(fix) from exc
+    if not CREDENTIAL_ID_MIN <= size <= CREDENTIAL_ID_MAX:
+        raise InputError(fix)
+    return value
