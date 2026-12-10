@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from darzi.runs.approve_lock import (
 from darzi.runs.approve_server import (
     CHANGED,
     IDLE,
+    NOT_FOUND,
     REQUEST_TTL,
     ApprovalServer,
 )
@@ -239,6 +241,59 @@ def test_an_expired_request_is_refused(
     assert answer.status == 404
     assert "expired" in answer.json()["message"]
     assert files(root) == before
+
+
+def test_a_request_expires_when_the_wall_clock_passes_its_life(
+    root: Path, pk: SoftPasskey, clock: Clock
+) -> None:
+    # The monotonic clock stops while the computer sleeps; the wall clock
+    # does not. Two hours of sleep expire the request and stop the server.
+    wall = Clock()
+    with started(root, clock, wall) as server:
+        request_id = new_request(server, run_dir(root))
+        page = open_page(server, request_id)
+        before = files(root)
+        wall.now += 2 * 60 * 60
+        reply = open_page(server, request_id).reply
+        assert (reply.status, reply.text()) == (404, NOT_FOUND)
+        answer = tap(server, pk, request_id, 0, page)
+        assert answer.status == 404
+        assert answer.json()["message"] == NOT_FOUND
+        assert files(root) == before
+        assert server.should_stop()
+
+
+def test_a_wall_clock_that_goes_back_does_not_extend_a_request(
+    root: Path, pk: SoftPasskey, clock: Clock
+) -> None:
+    wall = Clock()
+    with started(root, clock, wall) as server:
+        request_id = new_request(server, run_dir(root))
+        page = open_page(server, request_id)
+        wall.now -= 2 * 60 * 60
+        clock.now += REQUEST_TTL - 1
+        assert open_page(server, request_id).reply.status == 200
+        clock.now += 2
+        assert open_page(server, request_id).reply.status == 404
+        answer = tap(server, pk, request_id, 0, page)
+        assert answer.json()["message"] == NOT_FOUND
+        # The idle time also holds on the monotonic clock alone.
+        clock.now += IDLE - 2
+        assert not server.should_stop()
+        clock.now += 2
+        assert server.should_stop()
+
+
+def test_the_server_stops_idle_when_the_wall_clock_jumps(
+    root: Path, clock: Clock
+) -> None:
+    wall = Clock()
+    with started(root, clock, wall) as server:
+        assert not server.should_stop()
+        wall.now += IDLE - 1
+        assert not server.should_stop()
+        wall.now += 1
+        assert server.should_stop()
 
 
 def test_a_second_use_of_a_target_is_refused(
@@ -596,6 +651,25 @@ def test_a_lock_file_that_is_not_a_regular_file_is_refused(
         assert not (tmp_path / "target").exists()
     finally:
         path.unlink()
+
+
+def test_a_lock_file_with_a_hard_link_is_refused(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    other = folder / "other"
+    other.write_bytes(b"keep")
+    path = lock_path(root)
+    os.link(other, path)
+    with pytest.raises(InputError, match="hard links"):
+        take_lock(root)
+    with pytest.raises(InputError, match="hard links"):
+        is_held(root)
+    with pytest.raises(approve_server.StartError, match="hard links"):
+        ApprovalServer.start(root)
+    assert other.read_bytes() == b"keep"
 
 
 def test_the_server_stops_when_no_request_is_open(

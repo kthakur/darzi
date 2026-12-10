@@ -78,6 +78,12 @@ def _check_fd(fd: int, path: Path) -> None:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
         raise _bad_file(path)
+    if info.st_nlink != 1:
+        # A hard link: a write to the lock file would change the other file.
+        raise InputError(
+            f"the lock file {path} has {info.st_nlink} hard links; it must have "
+            "one. Remove the file and check the temporary folder."
+        )
 
 
 class ServerLock:

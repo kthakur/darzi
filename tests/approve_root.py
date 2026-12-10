@@ -116,9 +116,17 @@ def files(root: Path) -> dict[str, bytes]:
 
 
 @contextmanager
-def started(root: Path, clock: Clock) -> Generator[ApprovalServer]:
-    """Start an approval server in this process; close it at the end."""
-    server = ApprovalServer.start(root, clock, lambda: DAY)
+def started(
+    root: Path, clock: Clock, wall: Clock | None = None
+) -> Generator[ApprovalServer]:
+    """Start an approval server in this process; close it at the end.
+
+    `clock` is the fake monotonic clock and `wall` the fake wall clock (a
+    frozen one when the test gives none).
+    """
+    server = ApprovalServer.start(
+        root, clock, lambda: DAY, Clock() if wall is None else wall
+    )
     try:
         yield server
     finally:

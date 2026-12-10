@@ -154,18 +154,30 @@ class PendingTarget:
 
 @dataclass
 class PendingRequest:
-    """A pending request: its id, its expiry, its targets and page tokens."""
+    """A pending request: its id, its expiry, its targets and page tokens.
+
+    `expires` is on the monotonic clock and `wall_expires` on the wall clock.
+    The request expires when either clock reaches its expiry: the monotonic
+    clock can stop while the computer sleeps, and the wall clock can go back.
+    """
 
     id: str
     created: float
     expires: float
+    wall_expires: float
     credential_id: str
     targets: list[PendingTarget]
     tokens: list[str] = field(default_factory=lambda: [])
 
-    def is_open(self, now: float) -> bool:
+    def expired(self, now: float, wall_now: float) -> bool:
+        """Return True when either clock reached the expiry."""
+        return now >= self.expires or wall_now >= self.wall_expires
+
+    def is_open(self, now: float, wall_now: float) -> bool:
         """Return True when the request is not expired and has an open target."""
-        return now < self.expires and any(t.state == OPEN for t in self.targets)
+        return not self.expired(now, wall_now) and any(
+            t.state == OPEN for t in self.targets
+        )
 
 
 def _shown(value: Any) -> str:
@@ -191,9 +203,11 @@ def company_and_role(run_dir: Path) -> tuple[str, str]:
 class ApprovalState:
     """The pending requests in memory, and the routes of the approve page.
 
-    `clock` gives the time in seconds (a fake clock in the tests); `today`
-    gives the date of a new record. `rp_id` and `port` are the settings with
-    which the server started.
+    `clock` gives the monotonic time and `wall` the wall-clock time, in
+    seconds (fake clocks in the tests). The expiry of a request and the idle
+    stop hold against both clocks: the first clock that says the time is over
+    wins. `today` gives the date of a new record. `rp_id` and `port` are the
+    settings with which the server started.
     """
 
     def __init__(
@@ -203,34 +217,47 @@ class ApprovalState:
         port: int,
         clock: Callable[[], float] = time.monotonic,
         today: Callable[[], dt.date] = dt.date.today,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         """Make an empty state; the idle time starts now."""
         self.repo = repo
         self.rp_id = rp_id
         self.port = port
         self.clock = clock
+        self.wall = wall
         self.today = today
         self.requests: dict[str, PendingRequest] = {}
         self.last_open = clock()
+        self.wall_last_open = wall()
 
     # --- Time -------------------------------------------------------------
 
     def prune(self) -> None:
         """Remove each expired request, and note the time of the last open one."""
         now = self.clock()
+        wall_now = self.wall()
         for key, req in list(self.requests.items()):
-            if now >= req.expires:
+            if req.expired(now, wall_now):
                 if any(t.state == OPEN for t in req.targets):
-                    # The request was open until it expired.
-                    self.last_open = max(self.last_open, req.expires)
+                    # The request was open until it expired. One clock can
+                    # pass the expiry before the other: never note a time
+                    # after now.
+                    self.last_open = max(self.last_open, min(req.expires, now))
+                    self.wall_last_open = max(
+                        self.wall_last_open, min(req.wall_expires, wall_now)
+                    )
                 del self.requests[key]
-            elif req.is_open(now):
+            elif req.is_open(now, wall_now):
                 self.last_open = now
+                self.wall_last_open = wall_now
 
     def idle(self) -> bool:
-        """Return True when no request was open for `IDLE` seconds."""
+        """Return True when either clock says no request was open for `IDLE`."""
         self.prune()
-        return self.clock() - self.last_open >= IDLE
+        return (
+            self.clock() - self.last_open >= IDLE
+            or self.wall() - self.wall_last_open >= IDLE
+        )
 
     # --- A new request ----------------------------------------------------
 
@@ -331,15 +358,18 @@ class ApprovalState:
         if not pending:
             return {"ok": True, "id": None, "expires_in": 0, "targets": rows}
         now = self.clock()
+        wall_now = self.wall()
         req = PendingRequest(
             id=secrets.token_urlsafe(16),
             created=now,
             expires=now + REQUEST_TTL,
+            wall_expires=wall_now + REQUEST_TTL,
             credential_id=credential_id,
             targets=pending,
         )
         self.requests[req.id] = req
         self.last_open = now
+        self.wall_last_open = wall_now
         return {"ok": True, "id": req.id, "expires_in": REQUEST_TTL, "targets": rows}
 
     def _prepare(self, kind: str, path: Path, settings: Approval) -> Prepared:
@@ -532,6 +562,7 @@ class ApprovalServer:
         repo: Path,
         clock: Callable[[], float] = time.monotonic,
         today: Callable[[], dt.date] = dt.date.today,
+        wall: Callable[[], float] = time.time,
     ) -> ApprovalServer:
         """Take the lock, make the control socket, listen, and write the lock file.
 
@@ -552,7 +583,7 @@ class ApprovalServer:
             raise StartError(str(exc)) from exc
         if lock is None:
             raise StartError("another approval server runs", busy=True)
-        state = ApprovalState(repo, passkey.rp_id, passkey.port, clock, today)
+        state = ApprovalState(repo, passkey.rp_id, passkey.port, clock, today, wall)
         control: socket.socket | None = None
         control_path: Path | None = None
         try:
