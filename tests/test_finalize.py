@@ -36,7 +36,7 @@ from darzi.render import resume_matcher
 from darzi.render.port import RenderError
 from darzi.render.resume_matcher import ResumeMatcher, Runner, clone_commit
 from darzi.runs import finalize as finalize_module
-from darzi.runs.approve import run_is_approved
+from darzi.runs.approve import record_and_sign_passkey, run_is_approved
 from darzi.runs.finalize import (
     NO_LINKS,
     Finalized,
@@ -46,14 +46,17 @@ from darzi.runs.finalize import (
     finalize,
     lock_path,
 )
+from darzi.runs.passkey import allowed_signers_line, fingerprint
 from darzi.runs.roundtrip import check_letter, check_resume, extract_text
 from darzi.runs.runs import content_hash
 from darzi.runs.signing import record_bytes, run_target
 
+from .passkey_fakes import RP_ID, SoftPasskey
 from .pdf_fakes import pdf_bytes
 from .render_fakes import FakeCli, fake_install, fake_renderer
 from .resume_pdf import pdf_lines
 from .signing_root import (
+    NAMESPACE,
     SIGNER,
     approve,
     make_key,
@@ -194,6 +197,37 @@ def _fingerprint(run: Path) -> str | None:
 
 
 # --- Success ------------------------------------------------------------------
+
+
+def test_the_manifest_has_the_fingerprint_of_the_passkey(tmp_path: Path) -> None:
+    # W-17.2: a run approved with a passkey; finalize writes the passkey key.
+    run_dir = _make_run(tmp_path)
+    root = run_dir.parents[1]
+    passkey = SoftPasskey()
+    line = allowed_signers_line(SIGNER, NAMESPACE, passkey.point(), RP_ID)
+    with (root / "allowed_signers").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    run = load_run(run_dir)
+    digest = content_hash(run.tailored, run.letter)
+    target = run_target(run_dir)
+    data = record_bytes("run", target, DAY, digest, SIGNER)
+    record_and_sign_passkey(
+        root,
+        load_config(root).approval,
+        "run",
+        target,
+        run_dir / "approval.json",
+        data,
+        digest,
+        passkey.assertion(data, NAMESPACE),
+        RP_ID,
+        target_path=run_dir,
+    )
+    _finalize(run_dir)
+    manifest = _manifest(run_dir)
+    assert manifest["signed"] is True
+    assert manifest["signer_fingerprint"] == fingerprint(passkey.blob())
+    assert _fingerprint(run_dir) == fingerprint(passkey.blob())
 
 
 def test_three_files_and_a_manifest(run_dir: Path) -> None:
