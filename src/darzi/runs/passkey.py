@@ -500,8 +500,16 @@ def pack_sshsig(
     return _armor(outer)
 
 
-# The whitespace that the C `isspace()` of OpenSSH's base64 decoder skips.
-_B64_SPACE = b" \t\n\v\f\r"
+# The bytes that OpenSSH's base64 decoder `b64_pton()` skips with the C
+# `isspace()`. ssh-keygen calls `msetlocale()`, so the result depends on the C
+# library and the locale. In a UTF-8 locale the macOS `isspace()` is also true
+# for the single byte 0xA0, so ssh-keygen on macOS skips it. 0x85 (NEL) is a
+# space byte in some other single-byte locales, so this set skips it too. To
+# skip more bytes here than ssh-keygen does is safe: ssh-keygen runs first and
+# is the gate, and this decoder reads only a signature that ssh-keygen
+# accepted. If ssh-keygen does not skip such a byte, it refuses the file, and
+# the verdict is "not approved" before this code runs.
+_B64_SPACE = b" \t\n\v\f\r\x85\xa0"
 
 
 def _dearmor(armored: bytes) -> bytes:
@@ -512,7 +520,8 @@ def _dearmor(armored: bytes) -> bytes:
     the first LF followed by the END line (a CR before that LF is whitespace);
     text after the END line is ignored; a NUL is accepted only as the last body
     byte, where the body ends; the decoder skips whitespace anywhere and needs
-    canonical base64 (padding, zero bits after the last byte). So this
+    canonical base64 (padding, zero bits after the last byte). See `_B64_SPACE`
+    for the bytes that count as whitespace. So this
     function reads the same bytes that `ssh-keygen -Y verify` checks. Raise
     ValueError for each other input.
     """

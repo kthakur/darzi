@@ -1058,6 +1058,44 @@ def test_a_reshaped_ed25519_signature_gives_the_same_verdict(
     assert verdict.approved and verdict.reason == ""
 
 
+def _with_high_space(armored: bytes, byte: bytes) -> bytes:
+    """Put `byte` (0x85 or 0xA0) inside the first body line of `armored`."""
+    lines = armored.split(b"\n")
+    first = lines[1]
+    lines[1] = first[:10] + byte + first[10:]
+    return b"\n".join(lines)
+
+
+@pytest.mark.parametrize("byte", [b"\xa0", b"\x85"], ids=["a0", "85"])
+def test_dearmor_skips_the_high_space_bytes(byte: bytes) -> None:
+    # In a UTF-8 locale the macOS isspace() is true for 0xA0, so ssh-keygen on
+    # macOS skips it. 0x85 is skipped as a margin. The decoder reads the same
+    # blob as for the canonical armor.
+    armored = _armor(_sshsig(b"key", _inner_ed25519()))
+    shaped = _with_high_space(armored, byte)
+    assert passkey._dearmor(shaped) == passkey._dearmor(armored)  # pyright: ignore[reportPrivateUsage]
+    assert signature_flags(shaped) == signature_flags(armored)
+
+
+@pytest.mark.parametrize("byte", [b"\xa0", b"\x85"], ids=["a0", "85"])
+def test_a_high_space_in_an_ed25519_signature_follows_ssh_keygen(
+    root: Path, byte: bytes
+) -> None:
+    # ssh-keygen is the gate. Whether it skips the byte depends on the C
+    # library and the locale (macOS in a UTF-8 locale skips 0xA0 and refuses
+    # 0x85). The verdict must follow what ssh-keygen does with the file here.
+    record = selection_record(_ux(root))
+    sig = sig_path(record)
+    canonical = sig.read_bytes()
+    sig.write_bytes(_with_high_space(canonical, byte))
+    assert signature_flags(sig.read_bytes()) == signature_flags(canonical)
+    keygen_accepts = signature_verifies(root, record)
+    verdict = _ux_verdict(root)
+    assert verdict.approved is keygen_accepts
+    if keygen_accepts:
+        assert verdict.reason == ""
+
+
 def test_two_signatures_in_one_file_give_the_first(root: Path, pk: SoftPasskey) -> None:
     # ssh-keygen reads only up to the first END line, and so does the UV rule.
     data = _ux_data(root)
