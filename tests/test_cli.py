@@ -36,6 +36,7 @@ SPEC_COMMANDS = {
     "doctor",
     "workflow",
     "commit-run",
+    "passkey",
 }
 
 

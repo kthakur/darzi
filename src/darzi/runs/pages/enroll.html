@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>darzi: make the approval passkey</title>
+<style nonce="{{nonce}}">
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 32rem; padding: 0 1rem; line-height: 1.5; }
+button { font-size: 1.1rem; padding: 0.7rem 1.2rem; }
+#status { margin-top: 1.5rem; font-weight: bold; }
+</style>
+</head>
+<body>
+<main id="app" data-rp-id="{{rp_id}}" data-challenge="{{challenge}}" data-token="{{token}}">
+<h1>Make the approval passkey</h1>
+<p>This page makes one passkey for darzi approvals on this device.
+The device asks for Face ID, Touch ID or the device passcode.</p>
+<p>Host: <code id="host"></code></p>
+<button id="make" type="button">Make the passkey</button>
+<p id="status" role="status"></p>
+</main>
+<script nonce="{{nonce}}">
+"use strict";
+(function () {
+  const app = document.getElementById("app");
+  const status = document.getElementById("status");
+  const button = document.getElementById("make");
+  const rpId = app.getAttribute("data-rp-id");
+  const token = app.getAttribute("data-token");
+  const challenge = app.getAttribute("data-challenge");
+  document.getElementById("host").textContent = rpId;
+
+  function toB64url(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let text = "";
+    for (let i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function fromB64url(text) {
+    const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(plain.length);
+    for (let i = 0; i < plain.length; i++) { bytes[i] = plain.charCodeAt(i); }
+    return bytes;
+  }
+
+  button.addEventListener("click", async function () {
+    button.disabled = true;
+    status.textContent = "Waiting for the passkey prompt.";
+    try {
+      const credential = await navigator.credentials.create({ publicKey: {
+        rp: { id: rpId, name: "darzi" },
+        user: {
+          id: crypto.getRandomValues(new Uint8Array(16)),
+          name: "darzi-approval",
+          displayName: "darzi approval"
+        },
+        challenge: fromB64url(challenge),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: {
+          residentKey: "required",
+          requireResidentKey: true,
+          userVerification: "required"
+        },
+        attestation: "none",
+        timeout: 300000
+      } });
+      const response = credential.response;
+      const body = {
+        token: token,
+        rawId: toB64url(credential.rawId),
+        clientDataJSON: toB64url(response.clientDataJSON),
+        authenticatorData: toB64url(response.getAuthenticatorData()),
+        publicKey: toB64url(response.getPublicKey()),
+        publicKeyAlgorithm: response.getPublicKeyAlgorithm()
+      };
+      const reply = await fetch("/enroll/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const result = await reply.json();
+      status.textContent = String(result.message);
+    } catch (error) {
+      status.textContent = "No passkey was made (" + String(error && error.name) + "). Run the command again.";
+    }
+  });
+}());
+</script>
+</body>
+</html>

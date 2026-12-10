@@ -144,6 +144,24 @@ def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+_B64URL = re.compile(r"[A-Za-z0-9_-]*")
+
+
+def b64url_decode(text: str) -> bytes:
+    """Return the bytes of the base64url text `text`, with no padding.
+
+    Only the base64url alphabet is accepted, with no padding, no space and
+    unused bits of zero (the text must be the one that `b64url()` gives).
+    Raise ValueError for each other text.
+    """
+    if not _B64URL.fullmatch(text) or len(text) % 4 == 1:
+        raise ValueError("the text is not base64url with no padding")
+    data = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    if b64url(data) != text:
+        raise ValueError("the text is not base64url with no padding")
+    return data
+
+
 def challenge(record: bytes, namespace: str) -> str:
     """Return the WebAuthn challenge for `record`: base64url of `signed_data()`."""
     return b64url(signed_data(record, namespace))

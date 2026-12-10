@@ -1,0 +1,380 @@
+"""The local passkey server: the guards, the headers and the pages (W-17.3).
+
+The server binds 127.0.0.1 on a free port; no test connects a socket (see
+tests/web_client.py).
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+from collections.abc import Iterator
+from importlib import resources
+from typing import Any
+
+import pytest
+
+from darzi.runs import localweb
+from darzi.runs.enroll import EnrollSession
+from darzi.runs.localweb import (
+    BIND,
+    MAX_BODY,
+    LocalServer,
+    Response,
+    json_response,
+    new_token,
+    page,
+    same_token,
+    strict_json,
+)
+
+from .passkey_fakes import ORIGIN, RP_ID
+from .web_client import page_values, parse, raw_exchange, request
+
+
+class EchoSession:
+    """A session with one page and one POST route that returns the body."""
+
+    def __init__(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+
+    def get(self, path: str) -> Response | None:
+        if path != "/page":
+            return None
+        return Response(200, "text/plain; charset=utf-8", b"page")
+
+    def post(self, path: str, body: dict[str, Any]) -> Response | None:
+        if path != "/post":
+            return None
+        self.posts.append(body)
+        return json_response(200, {"ok": True})
+
+
+@pytest.fixture
+def echo() -> EchoSession:
+    return EchoSession()
+
+
+@pytest.fixture
+def notes() -> list[str]:
+    return []
+
+
+@pytest.fixture
+def server(echo: EchoSession, notes: list[str]) -> Iterator[LocalServer]:
+    srv = LocalServer(0, RP_ID, echo, notes.append)
+    yield srv
+    srv.server_close()
+
+
+# --- The bind address ---------------------------------------------------------
+
+
+def test_the_server_binds_127_0_0_1_only(server: LocalServer) -> None:
+    assert BIND == "127.0.0.1"
+    assert server.server_address[0] == "127.0.0.1"
+    params = list(inspect.signature(LocalServer.__init__).parameters)
+    assert params == ["self", "port", "rp_id", "session", "notice"]
+
+
+def test_a_port_in_use_raises_oserror(server: LocalServer, echo: EchoSession) -> None:
+    port = server.server_address[1]
+    with pytest.raises(OSError):
+        LocalServer(port, RP_ID, echo)
+
+
+# --- GET ----------------------------------------------------------------------
+
+
+def test_a_good_get(server: LocalServer) -> None:
+    reply = request(server, "GET", "/page")
+    assert reply.status == 200 and reply.body == b"page"
+
+
+def test_each_response_has_the_security_headers(server: LocalServer) -> None:
+    for reply in (
+        request(server, "GET", "/page"),
+        request(server, "GET", "/nothing"),
+        request(server, "GET", "/page", host="other.example.com"),
+    ):
+        policy = reply.header("Content-Security-Policy")
+        assert re.fullmatch(
+            r"default-src 'none'; script-src 'nonce-[A-Za-z0-9_-]{24}'; "
+            r"style-src 'nonce-[A-Za-z0-9_-]{24}'; connect-src 'self'; "
+            r"base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            policy,
+        )
+        assert reply.header("Cache-Control") == "no-store"
+        assert reply.header("Referrer-Policy") == "no-referrer"
+        assert reply.header("X-Content-Type-Options") == "nosniff"
+        assert reply.header("Server") == "darzi"
+
+
+def test_a_wrong_host_is_refused(server: LocalServer, notes: list[str]) -> None:
+    for host in (
+        "other.example.com",
+        f"{RP_ID}:443",
+        "127.0.0.1:8765",
+        "APPROVE.example.com",
+    ):
+        reply = request(server, "GET", "/page", host=host)
+        assert reply.status == 403
+        assert reply.body == b"Forbidden."
+    assert notes[-1] == f"Refused a request: Host 'APPROVE.example.com' is not {RP_ID}."
+
+
+def test_no_host_or_two_hosts_are_refused(server: LocalServer) -> None:
+    assert request(server, "GET", "/page", host=None).status == 403
+    two = request(server, "GET", "/page", extra=[("Host", RP_ID)])
+    assert two.status == 403
+
+
+def test_the_host_note_shows_no_control_character(
+    server: LocalServer, notes: list[str]
+) -> None:
+    request(server, "GET", "/page", host="a\x1b[31mb")
+    assert "\x1b" not in notes[-1]
+
+
+@pytest.mark.parametrize("address", ["10.0.0.5", "192.0.2.1", "::1", "127.0.0.2"])
+def test_a_client_other_than_127_0_0_1_is_refused(
+    server: LocalServer, address: str
+) -> None:
+    reply = request(server, "GET", "/page", client=(address, 50000))
+    assert reply.status == 403
+
+
+def test_an_unknown_route_is_404(server: LocalServer) -> None:
+    assert request(server, "GET", "/").status == 404
+    assert request(server, "GET", "/page?x=1").status == 404
+    assert request(server, "GET", f"https://{RP_ID}/page").status == 404
+    assert request(server, "POST", "/nothing", body={"a": 1}).status == 404
+
+
+def test_a_refusal_has_no_detail_from_the_request(server: LocalServer) -> None:
+    reply = request(server, "GET", "/<script>alert(1)</script>")
+    assert reply.status == 404 and reply.body == b"Not found."
+    # A request line that does not parse gets only the fixed text (no headers:
+    # the request has no HTTP version to answer in).
+    raw = raw_exchange(server, b"GET /<b>x</b> HTTP/9.9 extra\r\n\r\n")
+    assert raw == b"Bad request."
+    raw = raw_exchange(server, b"GET /<b>x</b> HTTP/9.9\r\n\r\n")
+    assert raw == b"Error."
+    put = request(server, "PUT", "/<i>x</i>")
+    assert put.status == 501 and b"<i>" not in put.body
+
+
+# --- POST ---------------------------------------------------------------------
+
+
+def test_a_good_post(server: LocalServer, echo: EchoSession) -> None:
+    reply = request(server, "POST", "/post", body={"a": 1})
+    assert reply.status == 200 and reply.json() == {"ok": True}
+    assert echo.posts == [{"a": 1}]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        "null",
+        "https://other.example.com",
+        f"https://{RP_ID}:443",
+        f"http://{RP_ID}",
+        f"https://{RP_ID}/",
+        "HTTPS://APPROVE.EXAMPLE.COM",
+    ],
+)
+def test_a_post_without_the_origin_is_refused(
+    server: LocalServer, echo: EchoSession, origin: str | None
+) -> None:
+    reply = request(server, "POST", "/post", body={"a": 1}, origin=origin)
+    assert reply.status == 403
+    assert echo.posts == []
+
+
+def test_two_origins_are_refused(server: LocalServer, echo: EchoSession) -> None:
+    reply = request(server, "POST", "/post", body={"a": 1}, extra=[("Origin", ORIGIN)])
+    assert reply.status == 403 and echo.posts == []
+
+
+def test_a_post_with_a_wrong_host_is_refused(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    reply = request(server, "POST", "/post", body={"a": 1}, host="other.example.com")
+    assert reply.status == 403 and echo.posts == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs"),
+    [
+        {"content_type": None},
+        {"content_type": "text/plain"},
+        {"content_type": "application/x-www-form-urlencoded"},
+        {"content_type": "multipart/form-data"},
+        {"length": "abc"},
+        {"length": "-1"},
+        {"length": "+5"},
+        {"length": str(MAX_BODY + 1)},
+        {"data": b'{"a": 1, "a": 2}', "body": None},
+        {"data": b"[1, 2]", "body": None},
+        {"data": b"not json", "body": None},
+        {"data": b'{"a": "\xff"}', "body": None},
+        {"data": b"", "body": None},
+        {"extra": [("Transfer-Encoding", "chunked")]},
+        {"extra": [("Content-Length", "8")]},
+    ],
+)
+def test_a_bad_body_is_refused(
+    server: LocalServer, echo: EchoSession, kwargs: dict[str, Any]
+) -> None:
+    args: dict[str, Any] = {"body": {"a": 1}, **kwargs}
+    reply = request(server, "POST", "/post", **args)
+    assert reply.status == 400
+    assert reply.body == b"Bad request."
+    assert echo.posts == []
+
+
+def test_no_content_length_is_refused(server: LocalServer, echo: EchoSession) -> None:
+    raw = (
+        f"POST /post HTTP/1.1\r\nHost: {RP_ID}\r\nOrigin: {ORIGIN}\r\n"
+        "Content-Type: application/json\r\n\r\n{}"
+    ).encode()
+    assert parse(raw_exchange(server, raw)).status == 400
+    assert echo.posts == []
+
+
+def test_a_body_over_64_kib_is_refused(server: LocalServer, echo: EchoSession) -> None:
+    big = {"a": "x" * MAX_BODY}
+    assert request(server, "POST", "/post", body=big).status == 400
+    assert echo.posts == []
+    near = {"a": "x" * (MAX_BODY - 20)}
+    assert request(server, "POST", "/post", body=near).status == 200
+
+
+def test_a_short_body_is_refused(server: LocalServer, echo: EchoSession) -> None:
+    reply = request(server, "POST", "/post", data=b"{}", length="10", body=None)
+    assert reply.status == 400 and echo.posts == []
+
+
+# --- The serve loop -----------------------------------------------------------
+
+
+def test_serve_until_stops_at_the_deadline(server: LocalServer) -> None:
+    times = iter([5.0, 10.0])
+    assert server.serve_until(lambda: False, 10.0, lambda: next(times)) is False
+
+
+def test_serve_until_stops_when_done(server: LocalServer) -> None:
+    assert server.serve_until(lambda: True, 0.0, lambda: 99.0) is True
+
+
+def test_serve_until_handles_a_request_each_turn(
+    server: LocalServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[float] = []
+    monkeypatch.setattr(
+        server, "handle_request", lambda: calls.append(server.timeout or 0)
+    )
+    times = iter([0.0, 1.0, 2.0, 3.0])
+    assert server.serve_until(lambda: False, 3.0, lambda: next(times)) is False
+    assert calls == [1.0, 1.0, 1.0]
+
+
+def test_the_server_writes_no_log(
+    server: LocalServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    request(server, "GET", "/page")
+    request(server, "GET", "/nothing")
+    request(server, "POST", "/post", body={"a": "private text"})
+    raw_exchange(server, b"garbage\r\n\r\n")
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+# --- The helpers --------------------------------------------------------------
+
+
+def test_tokens() -> None:
+    token = new_token()
+    assert len(token) == 22 and token != new_token()
+    assert same_token(token, token)
+    assert not same_token(token + "x", token)
+    assert not same_token(None, token)
+    assert not same_token(1, token)
+
+
+def test_strict_json() -> None:
+    assert strict_json(b'{"a": {"b": 1}}') == {"a": {"b": 1}}
+    for data in (b'{"a": {"b": 1, "b": 2}}', b"1", b"\xff", b"{"):
+        with pytest.raises(ValueError):
+            strict_json(data)
+
+
+def test_page_escapes_each_value() -> None:
+    response = page(
+        "enroll",
+        {"rp_id": '"><script>x</script>', "challenge": "a&b", "token": "t'"},
+    )
+    text = response.body.decode()
+    assert "<script>x" not in text
+    assert "&quot;&gt;&lt;script&gt;x&lt;/script&gt;" in text
+    assert "a&amp;b" in text and "t&#x27;" in text
+
+
+def test_page_refuses_a_missing_or_an_extra_value() -> None:
+    with pytest.raises(ValueError):
+        page("enroll", {"rp_id": RP_ID, "challenge": "c"})
+    with pytest.raises(ValueError):
+        page("enroll", {"rp_id": RP_ID, "challenge": "c", "token": "t", "x": "y"})
+
+
+# --- The pages ----------------------------------------------------------------
+
+PAGE_NAMES = ("enroll", "test")
+
+
+@pytest.mark.parametrize("name", PAGE_NAMES)
+def test_each_page_is_static_and_has_no_external_url(name: str) -> None:
+    text = (
+        resources.files("darzi.runs")
+        .joinpath("pages", f"{name}.html")
+        .read_text(encoding="utf-8")
+    )
+    assert not re.search(r"""(src|href|action)\s*=""", text)
+    assert "http://" not in text and "https://" not in text
+    for word in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+    ):
+        assert word not in text, word
+    # Each value of the server goes into an attribute, never into the script.
+    script = text.split("<script", 1)[1]
+    assert "{{" not in script.split(">", 1)[1]
+
+
+def test_the_enroll_page_has_the_nonce_of_its_header() -> None:
+    srv = LocalServer(0, RP_ID, EnrollSession(RP_ID, "owner", "darzi-approval"))
+    try:
+        reply = request(srv, "GET", "/enroll")
+    finally:
+        srv.server_close()
+    assert reply.status == 200
+    nonce = re.search(r"'nonce-([^']+)'", reply.header("Content-Security-Policy"))
+    assert nonce is not None
+    text = reply.text()
+    assert text.count(f'nonce="{nonce.group(1)}"') == 2
+    assert page_values(reply)["rp-id"] == RP_ID
+    # A new page gets a new nonce.
+    assert page("enroll", {"rp_id": RP_ID, "challenge": "c", "token": "t"}).nonce != (
+        nonce.group(1)
+    )
+
+
+def test_the_module_reads_no_environment() -> None:
+    text = inspect.getsource(localweb)
+    for word in ("os.environ", "getenv", "0.0.0.0", "SO_REUSEPORT"):
+        assert word not in text, word

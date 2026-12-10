@@ -203,6 +203,7 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
 | `facts fit` | Checks `requirements.json` and writes the fit rating to `fit.json` |
 | `facts render` | Renders a draft PDF outside the run folder and prints the page count |
 | `facts approve` | Shows the full text and signs your approval. You only. |
+| `facts passkey` | `facts passkey enroll` makes your approval passkey and prints its `allowed_signers` line; `--test` signs a test record. You only. |
 | `facts finalize` | Makes the final PDF and Word files and `manifest.json` |
 | `facts finalize --handover` | Makes the same files with no signature, for you to use by hand |
 | `facts answers` | Checks `answers.yaml` |
@@ -333,8 +334,7 @@ red. It checks that each quote is in the post and that each fact exists.
 
 ## Privacy
 
-- Your facts, run folders and answers stay in your data root on your
-  computer.
+- Your facts, run folders and answers stay in your data root on your computer.
 - Darzi sends data outside this computer in two cases only: the one fetch of
   `facts new-run --url`, and the release lookup of `facts doctor`.
 - `facts doctor` also checks Resume Matcher on this computer only.

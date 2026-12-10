@@ -200,6 +200,9 @@ command can read is invalid input: the command tests the keys before it runs the
 rules, prints a short message that names the key, and gives exit code 2. No
 command sends data outside the machine, except `new-run --url` (one
 fetch) and `doctor` (a release-tag lookup).
+`facts passkey enroll` listens on `127.0.0.1` only, at the port of
+`[approval.passkey]`; Tailscale Serve on the owner's private network forwards
+`https://<rp_id>` to it, so the owner's phone can open its page.
 `doctor` also makes one local check: one GET to the health address of the
 Resume Matcher backend and one to its frontend, only after the loopback guard
 passes and the host name resolves to loopback addresses only.
@@ -223,6 +226,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts fit RUN` | Reads `requirements.json`, checks it, and writes `fit.json` with the rating (section 14) | New |
 | `facts render RUN --draft` | Renders `tailored.json` to a temporary PDF and prints the page count. Writes nothing in the run folder. | New |
 | `facts approve SELECTION` or `RUN` | Runs the checks, shows the full text, asks for yes, signs. Owner only. | Changed |
+| `facts passkey enroll [--test]` | Owner only, at a terminal. Serves the enroll page and prints the `allowed_signers` line, the fingerprint and the credential id of the new passkey. With `--test`, the owner signs a synthetic test record on the phone, and darzi verifies it with `allowed_signers`. Writes no file in the data root. | New (W-17.3) |
 | `facts finalize RUN` | Verifies the approval, makes the PDF and Word files, runs the round-trip check, writes `manifest.json`. Refuses a submitted run. | Changed |
 | `facts finalize RUN --handover` | The same, with no approval. `facts check` must have no errors. The manifest says `"signed": false`. | New |
 | `facts answers` | Checks `answers.yaml` | Port |

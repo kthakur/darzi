@@ -6,11 +6,13 @@ Each command comes with its work item of docs/SPEC.md section 11. Exit codes:
 
 import argparse
 import datetime as dt
+import errno
 import json
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -63,6 +65,13 @@ from darzi.runs.approve import (
     unreviewable,
 )
 from darzi.runs.commit import CommitFailed, commit_run
+from darzi.runs.enroll import (
+    ENROLL_PATH,
+    TEST_PATH,
+    EnrollSession,
+    PasskeyTestSession,
+    passkey_key,
+)
 from darzi.runs.finalize import (
     Refused,
     RoundTripFailed,
@@ -77,6 +86,7 @@ from darzi.runs.form import (
     fill_plan,
     mark_submitted,
 )
+from darzi.runs.localweb import LocalServer
 from darzi.runs.runs import (
     APPLICATIONS,
     APPROVAL,
@@ -89,6 +99,7 @@ from darzi.runs.signing import (
     run_target,
     selection_record,
     selection_target,
+    settings_problem,
     target_problem,
 )
 from darzi.runs.status import RunRow, list_runs
@@ -99,6 +110,8 @@ from darzi.workflows import NAMES as WORKFLOWS
 from darzi.workflows import load_workflow
 
 JSON_SCHEMA_VERSION = 1
+# The time that `facts passkey enroll` waits for the phone, in seconds.
+PASSKEY_WAIT = 600.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -164,6 +177,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     approve_cmd.add_argument(
         "target", type=Path, help="selections/<type>.yaml, or a run folder"
+    )
+    passkey_cmd = sub.add_parser(
+        "passkey", help="the approval passkey of the owner (at a terminal only)"
+    )
+    passkey_sub = passkey_cmd.add_subparsers(
+        dest="passkey_command", metavar="SUBCOMMAND", required=True
+    )
+    enroll_cmd = passkey_sub.add_parser(
+        "enroll",
+        parents=[common],
+        help="make the approval passkey and print its allowed_signers line",
+    )
+    enroll_cmd.add_argument(
+        "--test",
+        action="store_true",
+        help="sign one synthetic test record with the passkey and verify it",
     )
     render_cmd = sub.add_parser(
         "render",
@@ -256,6 +285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _status(args.repo, args.json)
     if command == "approve":
         return _approve(args.target, args.repo)
+    if command == "passkey":
+        return _passkey_enroll(args.repo, args.test, args.json)
     if command == "render":
         return _render(args.run, args.repo, args.draft, args.json)
     if command == "finalize":
@@ -983,6 +1014,169 @@ def _approved(target: Path, day: dt.date, digest: str, key: str | None) -> None:
         f"Approved {_line(str(target))} on {day.isoformat()} "
         f"(sha256 {digest[:12]}, key {key})."
     )
+
+
+def _passkey_enroll(repo_arg: Path | None, test: bool, as_json: bool) -> int:
+    name = "facts passkey enroll" + (" --test" if test else "")
+    # The terminal test comes first, before any file is read.
+    try:
+        require_terminal(sys.stdin.isatty())
+    except InputError as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 1
+    return passkey_enroll_steps(repo_arg, test, as_json, _today())
+
+
+def _notice(note: str) -> None:
+    print(_line(note), file=sys.stderr)
+
+
+def passkey_enroll_steps(
+    repo_arg: Path | None,
+    test: bool,
+    as_json: bool,
+    day: dt.date,
+    *,
+    limit: float = PASSKEY_WAIT,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Run `facts passkey enroll` (or `--test`) after the terminal test.
+
+    Serve the enroll page (or the test page) on 127.0.0.1 at the port of
+    `[approval.passkey]`, wait at most `limit` seconds of `clock` for the
+    phone, and print the result. The settings come only from `facts.toml`.
+    No file of the data root is written. Return the exit code.
+    """
+    name = "facts passkey enroll" + (" --test" if test else "")
+    try:
+        repo = find_repo(repo_arg)
+    except InputError as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        config = load_config(repo)
+    except InputError as exc:
+        print(f"{name}: {_line(str(exc))}", file=sys.stderr)
+        return 2
+    settings, passkey = config.approval, config.passkey
+    session: EnrollSession | PasskeyTestSession
+    try:
+        if passkey is None:
+            raise InputError(
+                "the passkey path is off: add [approval.passkey] to facts.toml"
+            )
+        problem = settings_problem(repo, settings)
+        signer, namespace = settings.signer, settings.namespace
+        if problem or signer is None or namespace is None:
+            raise InputError(
+                f"{problem or 'the [approval] settings are not complete'}. "
+                "Fix facts.toml first."
+            )
+        if test:
+            if passkey.credential_id is None:
+                raise InputError(
+                    "[approval.passkey] has no credential_id. Add the "
+                    'credential_id = "..." line that facts passkey enroll printed'
+                )
+            blob = passkey_key(repo, settings, passkey.rp_id)
+            session = PasskeyTestSession(
+                repo, settings, passkey.rp_id, passkey.credential_id, blob, day
+            )
+        else:
+            session = EnrollSession(passkey.rp_id, signer, namespace)
+    except InputError as exc:
+        print(f"{name}: {_line(str(exc))}", file=sys.stderr)
+        return 1
+    try:
+        server = LocalServer(passkey.port, passkey.rp_id, session, _notice)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            message = (
+                f"port {passkey.port} is in use. Stop the other program, or set "
+                "another port in [approval.passkey]."
+            )
+        else:
+            message = f"cannot listen on 127.0.0.1:{passkey.port}: {exc.strerror}."
+        print(f"{name}: {message}", file=sys.stderr)
+        return 1
+    path, what = (
+        (TEST_PATH, "sign the test record")
+        if test
+        else (ENROLL_PATH, "make the passkey")
+    )
+    try:
+        print(
+            f"Open https://{passkey.rp_id}{path} on the phone and {what}.",
+            file=sys.stderr if as_json else sys.stdout,
+            flush=True,
+        )
+        try:
+            finished = server.serve_until(session.done, clock() + limit, clock)
+        except KeyboardInterrupt:
+            finished = False
+    finally:
+        server.server_close()
+    if not finished or session.error is not None:
+        what_failed = (
+            "the test record was not signed" if test else "no passkey was made"
+        )
+        reason = f": {session.error}" if session.error else ""
+        print(
+            f"{name}: {what_failed}{_line(reason)}. Nothing was written.",
+            file=sys.stderr,
+        )
+        return 1
+    if isinstance(session, PasskeyTestSession):
+        return _print_tested(session, as_json)
+    return _print_enrolled(session, as_json)
+
+
+def _print_enrolled(session: EnrollSession, as_json: bool) -> int:
+    result = session.result
+    if result is None:
+        return 1
+    if as_json:
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "allowed_signers_line": result.line,
+            "fingerprint": result.fingerprint,
+            "credential_id": result.credential_id,
+        }
+        print(json.dumps(data, indent=2))
+        return 0
+    print("The passkey is made. Line for allowed_signers:")
+    print(result.line)
+    print(f"Fingerprint: {result.fingerprint}")
+    print(f"Credential id: {result.credential_id}")
+    print("Next steps:")
+    print("1. Add this line to allowed_signers, next to the old key.")
+    print(
+        f'2. Add credential_id = "{result.credential_id}" to [approval.passkey] '
+        "in facts.toml."
+    )
+    print("3. Then run: facts passkey enroll --test")
+    return 0
+
+
+def _print_tested(session: PasskeyTestSession, as_json: bool) -> int:
+    result = session.result
+    if result is None:
+        return 1
+    if as_json:
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "test": "passed",
+            "signer": result.signer,
+            "fingerprint": result.fingerprint,
+        }
+        print(json.dumps(data, indent=2))
+        return 0
+    print(
+        f"The passkey signed the test record. ssh-keygen accepted it for the "
+        f"signer {result.signer}. Key: {result.fingerprint}."
+    )
+    print("The test record approves nothing. No file was written.")
+    return 0
 
 
 def _today() -> dt.date:
