@@ -1,7 +1,8 @@
 """The generic privacy gate (docs/SPEC.md section 10).
 
 It scans `src/`, `tests/`, `docs/` and `scripts/`. It fails on an email address
-that is not at example.com or example.org, and on a phone number outside the
+that is not at example.com, example.org or openssh.com (OpenSSH algorithm
+names), and on a phone number outside the
 555-0100 to 555-0199 range. Inputs that must fail are built at run time, so the
 gate does not find its own test data.
 """
@@ -15,7 +16,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCANNED = ("src", "tests", "docs", "scripts")
-ALLOWED_DOMAINS = frozenset({"example.com", "example.org"})
+# openssh.com: OpenSSH algorithm names (for example a key type that ends in
+# "@openssh.com"), not a mailbox. The owner approved this on 2026-12-10 (#55).
+ALLOWED_DOMAINS = frozenset({"example.com", "example.org", "openssh.com"})
 
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})")
 # 10 to 15 digits. Between two digits: up to two of space ( ) . - characters.
