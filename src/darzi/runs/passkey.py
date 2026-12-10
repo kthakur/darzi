@@ -503,12 +503,12 @@ def pack_sshsig(
 # The bytes that OpenSSH's base64 decoder `b64_pton()` skips with the C
 # `isspace()`. ssh-keygen calls `msetlocale()`, so the result depends on the C
 # library and the locale. In a UTF-8 locale the macOS `isspace()` is also true
-# for the single byte 0xA0, so ssh-keygen on macOS skips it. 0x85 (NEL) is a
-# space byte in some other single-byte locales, so this set skips it too. To
-# skip more bytes here than ssh-keygen does is safe: ssh-keygen runs first and
-# is the gate, and this decoder reads only a signature that ssh-keygen
-# accepted. If ssh-keygen does not skip such a byte, it refuses the file, and
-# the verdict is "not approved" before this code runs.
+# for the single byte 0xA0, so ssh-keygen on macOS skips it, and this set skips
+# it too. This set also skips 0x85 (NEL), but only as a margin: no examined
+# macOS locale skips it. To skip more bytes here than ssh-keygen does is safe:
+# ssh-keygen runs first and is the gate, and this decoder reads only a
+# signature that ssh-keygen accepted. If ssh-keygen does not skip such a byte,
+# it refuses the file, and the verdict is "not approved" before this code runs.
 _B64_SPACE = b" \t\n\v\f\r\x85\xa0"
 
 
