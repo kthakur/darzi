@@ -263,7 +263,13 @@ def _verify_copy(
 ) -> tuple[bool, str | None]:
     """Write `sig_data` to a new private folder and run `_good_signature()`.
 
-    The folder has mode 0700 and is removed after the call.
+    The folder has mode 0700 and is removed after the call. The UV rule reads
+    `sig_data`, and ssh-keygen reads the copy; the copy is there so that both
+    read the same bytes.
+
+    Residual risk, accepted by owner decision 3 of issue #58: mode 0700 does
+    not stop a process of the same user from replacing the copy between the
+    write and the ssh-keygen call, and on Windows the mode has no effect.
     """
     folder = Path(tempfile.mkdtemp(prefix="darzi-verify-"))
     copy = folder / "approval.sig"

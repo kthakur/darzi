@@ -329,7 +329,35 @@ def test_a_new_passkey_approval_replaces_the_old_pair(
 
 def test_no_uv_is_refused_before_a_file_is_written(root: Path, pk: SoftPasskey) -> None:
     a = pk.assertion(_ux_data(root), NAMESPACE, flags=no_uv())
-    _refused(root, a, "no user verification")
+    # The message of check_assertion(), not the one of the UV rule.
+    message = "cannot sign: the assertion has no user verification (flag UV). "
+    _refused(root, a, re.escape(message + "Nothing is approved."))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"flags": no_uv()}, "no user verification \\(flag UV\\)"),
+        ({"flags": no_up()}, "no user presence"),
+        ({"origin": "https://other.example.com"}, "not from the origin"),
+    ],
+    ids=["no-uv", "no-up", "wrong-origin"],
+)
+def test_a_refused_assertion_keeps_the_old_pair(
+    root: Path, pk: SoftPasskey, kwargs: dict[str, Any], message: str
+) -> None:
+    # The ed25519 pair of ux is there. A refusal before the write keeps it.
+    record = selection_record(_ux(root))
+    old_record = record.read_bytes()
+    old_sig = sig_path(record).read_bytes()
+    before = _ux_verdict(root)
+    assert before.approved
+    a = pk.assertion(_ux_data(root), NAMESPACE, **kwargs)
+    with pytest.raises(InputError, match=message):
+        _sign_ux(root, a)
+    assert record.read_bytes() == old_record
+    assert sig_path(record).read_bytes() == old_sig
+    assert _ux_verdict(root) == before
 
 
 def test_no_up_is_refused(root: Path, pk: SoftPasskey) -> None:
@@ -689,16 +717,39 @@ def _spki(curve: ec.EllipticCurve, fmt: serialization.PublicFormat) -> bytes:
     return key.public_bytes(serialization.Encoding.DER, fmt)
 
 
+# One key for each refusal case below: a case must not mix two keys.
+_SPKI = SoftPasskey().spki()
+P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+
+def _on_curve(x: int, y: int) -> bool:
+    return (y * y - (x**3 - 3 * x + P256_B)) % P256_P == 0
+
+
+def _off_curve(spki: bytes) -> bytes:
+    """Flip one bit of the y of `spki`; the result is never on the curve."""
+    x = int.from_bytes(spki[27:59], "big")
+    y = int.from_bytes(spki[59:91], "big")
+    assert len(spki) == 91 and _on_curve(x, y)
+    # A point has two y values; one bit flip can give the other y, so try more.
+    for bit in range(8):
+        bad = y ^ (1 << bit)
+        if bad < P256_P and not _on_curve(x, bad):
+            return spki[:59] + bad.to_bytes(32, "big")
+    raise AssertionError("no bit flip gives a point off the curve")
+
+
 @pytest.mark.parametrize(
     "spki",
     [
         _spki(ec.SECP384R1(), serialization.PublicFormat.SubjectPublicKeyInfo),
         _spki(ec.SECP256R1(), serialization.PublicFormat.CompressedPoint),
-        SoftPasskey().spki()[:-1],
-        SoftPasskey().spki() + b"\x00",
-        SoftPasskey().spki()[:-1] + bytes([SoftPasskey().spki()[-1] ^ 1]),
-        SoftPasskey().spki()[:26] + b"\x05" + SoftPasskey().spki()[27:],
-        SoftPasskey().spki()[:27] + b"\xff" * 32 + SoftPasskey().spki()[59:],
+        _SPKI[:-1],
+        _SPKI + b"\x00",
+        _off_curve(_SPKI),
+        _SPKI[:26] + b"\x05" + _SPKI[27:],
+        _SPKI[:27] + b"\xff" * 32 + _SPKI[59:],
     ],
     ids=[
         "p384",
@@ -918,7 +969,6 @@ def _inner_ed25519(trailing: bytes = b"") -> bytes:
             b"-----BEGIN", b"-----BEGINX"
         ),
         b"junk\n" + _armor(_sshsig(b"key", _inner_ed25519())),
-        _armor(_sshsig(b"key", _inner_ed25519())) + _armor(_sshsig(b"k", b"")),
         _armor(b"SSHSIX" + _sshsig(b"key", _inner_ed25519())[6:]),
         _armor(_sshsig(b"key", _inner_ed25519(), version=2)),
         _armor(_sshsig(b"key", _inner_ed25519()) + b"\x00"),
@@ -928,6 +978,15 @@ def _inner_ed25519(trailing: bytes = b"") -> bytes:
             _sshsig(b"key", _string(SIG_TYPE) + _string(b"sig") + b"\x05" + b"\x00" * 4)
         ),
         b"-----BEGIN SSH SIGNATURE-----\n!!!!\n-----END SSH SIGNATURE-----\n",
+        b" " + _armor(_sshsig(b"key", _inner_ed25519())),
+        _armor(_sshsig(b"key", _inner_ed25519())).replace(b"-----\n", b"-----\r", 1),
+        _armor(_sshsig(b"key", _inner_ed25519())).replace(b"-----\n", b"----- \n", 1),
+        _armor(_sshsig(b"key", _inner_ed25519())).replace(b"\n-----END", b"-----END"),
+        _armor(_sshsig(b"key", _inner_ed25519())).replace(b"\n-----END", b"\r-----END"),
+        _armor(_sshsig(b"key", _inner_ed25519())).replace(b"\n", b"\n\0\n", 1),
+        _armor(b"SSHSIG\x00\x00\x00\x01\x01"),
+        _armor(b"SSHSIG\x00\x00\x00\x01").replace(b"AAE=", b"AAF="),
+        _armor(b"SSHSIG\x00\x00\x00\x01").replace(b"AAE=", b"AAE"),
     ],
     ids=[
         "empty",
@@ -935,7 +994,6 @@ def _inner_ed25519(trailing: bytes = b"") -> bytes:
         "cut",
         "bad-begin",
         "text-before",
-        "two-signatures",
         "bad-magic",
         "version-2",
         "trailing-outer",
@@ -943,11 +1001,80 @@ def _inner_ed25519(trailing: bytes = b"") -> bytes:
         "sk-no-flags",
         "webauthn-no-origin",
         "bad-base64",
+        "space-before",
+        "cr-after-begin",
+        "space-after-begin",
+        "no-lf-before-end",
+        "cr-not-lf-before-end",
+        "nul-inside",
+        "short",
+        "nonzero-pad-bits",
+        "no-padding",
     ],
 )
 def test_signature_flags_refuses(armored: bytes) -> None:
     with pytest.raises(ValueError):
         signature_flags(armored)
+
+
+def _reshape(armored: bytes, how: str) -> bytes:
+    """Change the armor of `armored` in a way that ssh-keygen accepts."""
+    if how == "crlf":
+        return armored.replace(b"\n", b"\r\n")
+    if how == "extra-newline":
+        return armored + b"\n"
+    if how == "text-after":
+        return armored + b"a comment\n\xff\n"
+    if how == "one-line":
+        lines = armored.split(b"\n")
+        return b"\n".join([lines[0], b"".join(lines[1:-2]), *lines[-2:]])
+    if how == "spaces":
+        lines = armored.split(b"\n")
+        body = [b" \t" + line + b"\x0b\x0c " for line in lines[1:-2]]
+        return b"\n".join([lines[0], *body, *lines[-2:]])
+    assert how == "nul-at-end"
+    return armored.replace(b"\n-----END", b"\0\n-----END")
+
+
+RESHAPES = ["crlf", "extra-newline", "text-after", "one-line", "spaces", "nul-at-end"]
+
+
+@pytest.mark.parametrize("how", RESHAPES)
+def test_signature_flags_reads_the_armor_that_ssh_keygen_reads(how: str) -> None:
+    armored = _armor(_sshsig(b"key", _inner_ed25519()))
+    assert signature_flags(_reshape(armored, how)) == ("ssh-ed25519", None)
+
+
+@pytest.mark.parametrize("how", RESHAPES)
+def test_a_reshaped_ed25519_signature_gives_the_same_verdict(
+    root: Path, how: str
+) -> None:
+    # The passphrase path: ssh-keygen accepts each shape, so the pair approves.
+    record = selection_record(_ux(root))
+    sig = sig_path(record)
+    sig.write_bytes(_reshape(sig.read_bytes(), how))
+    assert signature_verifies(root, record)
+    verdict = _ux_verdict(root)
+    assert verdict.approved and verdict.reason == ""
+
+
+def test_two_signatures_in_one_file_give_the_first(root: Path, pk: SoftPasskey) -> None:
+    # ssh-keygen reads only up to the first END line, and so does the UV rule.
+    data = _ux_data(root)
+    record = selection_record(_ux(root))
+    good = sig_path(record).read_bytes()
+    a = pk.assertion(data, NAMESPACE, flags=no_uv())
+    no_uv_sig = pack_sshsig(
+        pk.blob(), NAMESPACE, a.auth_data, a.client_json, a.signature
+    )
+    _write_pair(root, data, no_uv_sig + good)
+    assert signature_verifies(root, record)
+    assert signature_flags(no_uv_sig + good) == (SIG_TYPE, no_uv())
+    verdict = _ux_verdict(root)
+    assert verdict.approved is False
+    assert verdict.reason == "the security-key signature has no user verification"
+    _write_pair(root, data, good + no_uv_sig)
+    assert _ux_verdict(root).approved
 
 
 def test_signature_flags_of_other_types() -> None:

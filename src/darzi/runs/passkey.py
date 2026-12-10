@@ -500,19 +500,49 @@ def pack_sshsig(
     return _armor(outer)
 
 
+# The whitespace that the C `isspace()` of OpenSSH's base64 decoder skips.
+_B64_SPACE = b" \t\n\v\f\r"
+
+
 def _dearmor(armored: bytes) -> bytes:
-    try:
-        lines = armored.decode("ascii").split("\n")
-    except UnicodeDecodeError as exc:
-        raise ValueError("the signature is not ASCII") from exc
-    if lines and lines[-1] == "":
-        lines.pop()
-    if len(lines) < 3 or lines[0] != ARMOR_BEGIN or lines[-1] != ARMOR_END:
+    """Decode the armor of an SSHSIG as OpenSSH `sshsig_dearmor()` does.
+
+    The rules, from OpenSSH `sshsig.c` and its base64 decoder `b64_pton()`:
+    the BEGIN line must be at byte 0 and end with LF or CRLF; the body runs to
+    the first LF followed by the END line (a CR before that LF is whitespace);
+    text after the END line is ignored; a NUL is accepted only as the last body
+    byte, where the body ends; the decoder skips whitespace anywhere and needs
+    canonical base64 (padding, zero bits after the last byte). So this
+    function reads the same bytes that `ssh-keygen -Y verify` checks. Raise
+    ValueError for each other input.
+    """
+    begin = ARMOR_BEGIN.encode("ascii")
+    if not armored.startswith(begin):
         raise ValueError("the signature has no SSH SIGNATURE armor")
+    rest = armored[len(begin) :]
+    if rest.startswith(b"\r\n"):
+        rest = rest[2:]
+    elif rest.startswith(b"\n"):
+        rest = rest[1:]
+    else:
+        raise ValueError("the signature has no SSH SIGNATURE armor")
+    end = rest.find(b"\n" + ARMOR_END.encode("ascii"))
+    if end < 0:
+        raise ValueError("the signature has no SSH SIGNATURE armor")
+    body = rest[:end]
+    nul = body.find(b"\0")
+    if nul >= 0:
+        if nul != len(body) - 1:
+            raise ValueError("the signature is not valid base64")
+        body = body[:nul]
+    text = body.translate(None, _B64_SPACE)
     try:
-        return base64.b64decode("".join(lines[1:-1]), validate=True)
+        decoded = base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("the signature is not valid base64") from exc
+    if base64.b64encode(decoded) != text:
+        raise ValueError("the signature is not valid base64")
+    return decoded
 
 
 def signature_flags(armored: bytes) -> tuple[str, int | None]:
