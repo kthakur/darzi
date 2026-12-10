@@ -29,12 +29,14 @@ import os
 import pwd
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from darzi.config import Approval
 from darzi.paths import is_file
+from darzi.runs.passkey import UV, signature_flags
 from darzi.runs.runs import APPLICATIONS, APPROVAL
 
 # The OpenSSH tool. macOS and the Linux distributions install it here.
@@ -256,6 +258,48 @@ def _good_signature(
     return True, found.group(1)
 
 
+def _verify_copy(
+    allowed: Path, signer: str, namespace: str, sig_data: bytes, data: bytes
+) -> tuple[bool, str | None]:
+    """Write `sig_data` to a new private folder and run `_good_signature()`.
+
+    The folder has mode 0700 and is removed after the call. The UV rule reads
+    `sig_data`, and ssh-keygen reads the copy; the copy is there so that both
+    read the same bytes.
+
+    Residual risk, accepted by owner decision 3 of issue #58: mode 0700 does
+    not stop a process of the same user from replacing the copy between the
+    write and the ssh-keygen call, and on Windows the mode has no effect.
+    """
+    folder = Path(tempfile.mkdtemp(prefix="darzi-verify-"))
+    copy = folder / "approval.sig"
+    try:
+        with copy.open("xb") as f:
+            f.write(sig_data)
+        return _good_signature(allowed, signer, namespace, copy, data)
+    finally:
+        try:
+            copy.unlink(missing_ok=True)
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+def _uv_problem(sig_data: bytes) -> str:
+    """Return why a verified signature is not an approval by its flags, or "".
+
+    A security-key or passkey signature (`sk-*` or `webauthn-sk-*`) must have
+    the user verification flag UV. The rule reads only the signature bytes.
+    """
+    try:
+        _sig_type, flags = signature_flags(sig_data)
+    except (ValueError, UnicodeDecodeError):
+        return "the signature cannot be read"
+    if flags is not None and not flags & UV:
+        return "the security-key signature has no user verification"
+    return ""
+
+
 def _claims_problem(
     record: Any, kind: str, target: str, signer: str, current_hash: str
 ) -> str:
@@ -329,8 +373,10 @@ def verify_approval(
     exact bytes of the record with the signer, the namespace and the
     `allowed_signers` file of `settings`; then the record has exactly the six
     keys, schema version 2, this `kind`, `target` and signer, a valid date, and
-    a content hash equal to `current_hash`. Each other case is "not approved".
-    This function does not raise for a bad file or setting.
+    a content hash equal to `current_hash`. A signature of a security key or a
+    passkey (type `sk-*` or `webauthn-sk-*`) must also have the user
+    verification flag (UV); no setting changes this rule. Each other case is
+    "not approved". This function does not raise for a bad file or setting.
     """
     try:
         return _verify(repo, settings, kind, target, record, current_hash, target_path)
@@ -371,11 +417,17 @@ def _verify(
     data = _read_limited(record, MAX_RECORD)
     if data is None:
         return _no(f"{record.name} is absent, cannot be read, or is too large")
-    if _read_limited(sig, MAX_SIG) is None:
+    # Read the signature one time too. ssh-keygen reads a private copy of these
+    # bytes, and the UV rule parses the same bytes.
+    sig_data = _read_limited(sig, MAX_SIG)
+    if sig_data is None:
         return _no(f"{sig.name} is absent, cannot be read, or is too large")
-    good, fingerprint = _good_signature(allowed, signer, namespace, sig, data)
+    good, fingerprint = _verify_copy(allowed, signer, namespace, sig_data, data)
     if not good:
         return _no(f"the signature {sig.name} is not valid for {record.name}")
+    problem = _uv_problem(sig_data)
+    if problem:
+        return _no(problem)
     try:
         parsed: Any = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError):

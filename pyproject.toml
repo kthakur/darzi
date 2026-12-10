@@ -29,6 +29,7 @@ packages = ["src/darzi"]
 
 [dependency-groups]
 dev = [
+    "cryptography>=51.0.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "ruff>=0.17.4",

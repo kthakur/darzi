@@ -23,9 +23,18 @@ from darzi.config import Approval
 from darzi.facts.check import RunFiles
 from darzi.facts.repo import InputError
 from darzi.paths import is_file
+from darzi.runs.passkey import (
+    Assertion,
+    PasskeyError,
+    check_assertion,
+    find_passkey_key,
+    pack_sshsig,
+)
 from darzi.runs.runs import APPROVAL, content_hash
 from darzi.runs.signing import (
+    MAX_SIG,
     Verdict,
+    allowed_signers_path,
     key_path,
     record_bytes,
     run_target,
@@ -359,18 +368,48 @@ def record_and_sign(
         raise InputError(f"cannot sign: {problem or 'the settings are not complete'}.")
     sig = sig_path(record)
     data = record_bytes(kind, target, day, digest, settings.signer)
+    _write_new(record, sig, data, None)
+    if not sign_record(key, settings.namespace, record):
+        _clean_up(record, sig)
+        raise InputError("ssh-keygen did not sign the record. Nothing is approved.")
+    return _verify_new(repo, settings, kind, target, record, data, digest, target_path)
+
+
+def _write_new(record: Path, sig: Path, data: bytes, armored: bytes | None) -> None:
+    """Remove the old pair, then write `data` and, if given, `armored`.
+
+    If a write fails, both files are removed and InputError is raised.
+    """
     try:
         _remove(record, sig)
         with record.open("xb") as f:
             f.write(data)
+        if armored is not None:
+            with sig.open("xb") as f:
+                f.write(armored)
     except OSError as exc:
         _clean_up(record, sig)
         raise InputError(
             f"cannot write {record}: {exc.strerror}. Check the permissions."
         ) from exc
-    if not sign_record(key, settings.namespace, record):
-        _clean_up(record, sig)
-        raise InputError("ssh-keygen did not sign the record. Nothing is approved.")
+
+
+def _verify_new(
+    repo: Path,
+    settings: Approval,
+    kind: str,
+    target: str,
+    record: Path,
+    data: bytes,
+    digest: str,
+    target_path: Path,
+) -> Verdict:
+    """Read the new record again and verify the new pair.
+
+    The record must have the bytes `data`, and `verify_approval()` must approve
+    the pair. Else both files are removed and InputError is raised.
+    """
+    sig = sig_path(record)
     try:
         written = record.read_bytes()
     except OSError:
@@ -385,3 +424,84 @@ def record_and_sign(
             f"the new signature does not verify ({reason}). Nothing is approved."
         )
     return verdict
+
+
+# --- The passkey approval -----------------------------------------------------
+
+
+def passkey_blob(repo: Path, settings: Approval, rp_id: str) -> bytes:
+    """Return the one passkey key of the signer for `rp_id` in `allowed_signers`.
+
+    Raise InputError when the settings are not good, the file cannot be read,
+    or the file has no such key or more than one.
+    """
+    problem = settings_problem(repo, settings)
+    allowed = allowed_signers_path(repo, settings)
+    signer, namespace = settings.signer, settings.namespace
+    if problem or allowed is None or signer is None or namespace is None:
+        raise InputError(f"cannot sign: {problem or 'the settings are not complete'}.")
+    try:
+        text = allowed.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(
+            f"cannot read {allowed}. Check that it is a UTF-8 text file."
+        ) from exc
+    try:
+        return find_passkey_key(text, signer, namespace, rp_id)
+    except PasskeyError as exc:
+        raise InputError(f"cannot sign: {exc}.") from exc
+
+
+def record_and_sign_passkey(
+    repo: Path,
+    settings: Approval,
+    kind: str,
+    target: str,
+    record: Path,
+    data: bytes,
+    digest: str,
+    assertion: Assertion,
+    rp_id: str,
+    *,
+    target_path: Path,
+) -> Verdict:
+    """Write an approval record and the passkey signature, and verify the pair.
+
+    `data` is the record bytes from which the challenge was made
+    (`record_bytes()` at the time of the request). `digest` is the content hash
+    that the caller computed from the files at the time of the assertion.
+    Before a file is written: the settings must be good, `check_assertion()`
+    must pass, and `allowed_signers` must have exactly one passkey key of the
+    signer for `rp_id`. Then the steps are those of `record_and_sign()`: remove
+    the old pair, write the record and the signature, read the record again
+    and run `verify_approval()` with `digest`. If a step fails, the record and
+    the signature are removed, and InputError is raised.
+    """
+    problem = settings_problem(repo, settings)
+    namespace = settings.namespace
+    if problem or namespace is None:
+        raise InputError(f"cannot sign: {problem or 'the settings are not complete'}.")
+    try:
+        check_assertion(
+            assertion.auth_data, assertion.client_json, data, namespace, rp_id
+        )
+    except PasskeyError as exc:
+        raise InputError(f"cannot sign: {exc}. Nothing is approved.") from exc
+    blob = passkey_blob(repo, settings, rp_id)
+    try:
+        armored = pack_sshsig(
+            blob,
+            namespace,
+            assertion.auth_data,
+            assertion.client_json,
+            assertion.signature,
+        )
+    except ValueError as exc:
+        raise InputError(f"cannot sign: {exc}. Nothing is approved.") from exc
+    if len(armored) > MAX_SIG:
+        raise InputError(
+            "cannot sign: the signature is too large. Nothing is approved."
+        )
+    sig = sig_path(record)
+    _write_new(record, sig, data, armored)
+    return _verify_new(repo, settings, kind, target, record, data, digest, target_path)
