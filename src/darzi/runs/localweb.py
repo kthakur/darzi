@@ -17,12 +17,17 @@ A failed guard gives a fixed short text with no detail from the request. Each
 response has a strict Content-Security-Policy with a new nonce, and no cache.
 The server writes no log line. It is single-threaded: one request at a time.
 
-One request has at most `REQUEST_LIMIT` seconds from the accept, for all its
-reads, so a slow client cannot hold the server past the time limit of the
-session. A refused POST gets its reply with `Connection: close`; then the
-server closes its send side and reads (and drops) the rest of the body, at
-most `MAX_DRAIN` bytes in at most `DRAIN_TIMEOUT` seconds. So the client sees
-the refusal and not a connection reset.
+One request has at most `REQUEST_LIMIT` seconds from the accept for all its
+reads, and its reads also stop at the deadline of the session that
+`serve_until` got. So a slow client cannot hold the server past the session
+deadline. A POST whose body is complete after the session deadline gets a
+fixed refusal and does not reach the route of the session. So `serve_until`
+returns at most one `POLL` after the session deadline.
+
+A refused POST gets its reply with `Connection: close`; then the server closes
+its send side and reads (and drops) the rest of the body, at most `MAX_DRAIN`
+bytes in at most `DRAIN_TIMEOUT` seconds. So the client sees the refusal and
+not a connection reset.
 """
 
 from __future__ import annotations
@@ -204,6 +209,8 @@ class LocalServer(http.server.HTTPServer):
     `rp_id` is the host name that the pages have. `notice` gets a short note
     for each request that the `Host` guard refuses, for the terminal.
     `request_clock` measures the `REQUEST_LIMIT` of each request.
+    `serve_until` sets `session_deadline` and `session_clock` (its own
+    deadline and clock); before that, no session deadline applies.
     """
 
     request_clock: Callable[[], float] = staticmethod(time.monotonic)
@@ -219,6 +226,8 @@ class LocalServer(http.server.HTTPServer):
         self.rp_id = rp_id
         self.session = session
         self.notice = notice
+        self.session_deadline: float | None = None
+        self.session_clock: Callable[[], float] = time.monotonic
         super().__init__((BIND, port), GuardedHandler)
 
     def serve_until(
@@ -230,13 +239,23 @@ class LocalServer(http.server.HTTPServer):
         """Handle requests until `done()` is True or `clock()` reaches `deadline`.
 
         Return True when `done()` became True, and False at the deadline.
+        Each request also stops at `deadline` (see `GuardedHandler.setup`), so
+        the return is at most one `POLL` after `deadline`.
         """
+        self.session_deadline = deadline
+        self.session_clock = clock
         self.timeout = POLL
         while not done():
             if clock() >= deadline:
                 return False
             self.handle_request()
         return True
+
+    def session_left(self) -> float | None:
+        """Return the seconds to the session deadline, or None with no deadline."""
+        if self.session_deadline is None:
+            return None
+        return self.session_deadline - self.session_clock()
 
 
 class GuardedHandler(http.server.BaseHTTPRequestHandler):
@@ -246,7 +265,8 @@ class GuardedHandler(http.server.BaseHTTPRequestHandler):
     server_version = "darzi"
     sys_version = ""
     protocol_version = "HTTP/1.0"
-    # The end of the time of this request (`REQUEST_LIMIT`), set in setup().
+    # The end of the time of this request, set in setup(): `REQUEST_LIMIT`
+    # after the accept, or the session deadline when that is sooner.
     deadline: float = 0.0
 
     @property
@@ -255,10 +275,20 @@ class GuardedHandler(http.server.BaseHTTPRequestHandler):
         return cast(LocalServer, self.server)
 
     def setup(self) -> None:
-        """Set up the connection; each read stops at the request deadline."""
+        """Set up the connection; each read stops at the request deadline.
+
+        The request deadline is `REQUEST_LIMIT` after the accept, or the
+        session deadline when that is sooner. The time left in the session is
+        measured with the session clock and added to the request clock, so
+        the two clocks can differ.
+        """
         super().setup()
         clock = self.local.request_clock
-        self.deadline = clock() + REQUEST_LIMIT
+        limit = REQUEST_LIMIT
+        left = self.local.session_left()
+        if left is not None:
+            limit = min(limit, left)
+        self.deadline = clock() + limit
         raw = _DeadlineReader(self.connection, self.deadline, clock)
         self.rfile = io.BufferedReader(raw)
 
@@ -327,6 +357,11 @@ class GuardedHandler(http.server.BaseHTTPRequestHandler):
         if status or body is None:
             self.send_error(status or 400)
             self._drain()
+            return
+        left = self.local.session_left()
+        if left is not None and left <= 0:
+            # The body was complete after the session deadline: no route runs.
+            self.send_error(408)
             return
         response = self.local.session.post(self.path, body)
         if response is None:

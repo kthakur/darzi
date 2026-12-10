@@ -7,6 +7,7 @@ tests/web_client.py).
 from __future__ import annotations
 
 import inspect
+import io
 import re
 import socket
 import threading
@@ -24,6 +25,7 @@ from darzi.runs.localweb import (
     DRAIN_TIMEOUT,
     MAX_BODY,
     MAX_DRAIN,
+    POLL,
     REQUEST_LIMIT,
     LocalServer,
     Response,
@@ -362,6 +364,123 @@ def test_the_request_deadline_starts_at_the_accept(
     server.request_clock = FakeClock(100.0, 100.0 + REQUEST_LIMIT - 1)
     assert request(server, "POST", "/post", body={"a": 1}).status == 200
     assert echo.posts == [{"a": 1}]
+
+
+# --- The session deadline -----------------------------------------------------
+
+
+def _partial_request(server: LocalServer) -> tuple[bytes, bool]:
+    """Send a part of a POST and then nothing; return (the reply, alive)."""
+    ours, theirs = socket.socketpair()
+    ours.sendall(f"POST /post HTTP/1.1\r\nHost: {RP_ID}\r\nOrig".encode())
+
+    def handle() -> None:
+        try:
+            server.finish_request(theirs, LOOPBACK_CLIENT)
+        finally:
+            server.shutdown_request(theirs)
+
+    handler = threading.Thread(target=handle)
+    handler.start()
+    ours.settimeout(10)
+    received = ours.recv(65536)
+    handler.join(5)
+    ours.close()
+    return received, handler.is_alive()
+
+
+def test_a_request_near_the_session_deadline_is_cut_at_it(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    # The session clock and the request clock differ by 1000 s. The request
+    # starts 1 s before the session deadline: its reads stop at the session
+    # deadline, not `REQUEST_LIMIT` later. No real wait.
+    server.session_deadline = 1003.0
+    server.session_clock = FakeClock(1002.0)
+    clock = FakeClock(2.0, 2.0, 3.0)
+    server.request_clock = clock
+    received, alive = _partial_request(server)
+    assert not alive
+    assert received == b""
+    assert echo.posts == []
+    assert clock.times == [3.0]
+
+
+def test_a_post_complete_after_the_session_deadline_is_not_routed(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    # At the accept 1 s is left; when the body is complete, the time is over.
+    server.session_deadline = 10.0
+    server.session_clock = FakeClock(9.0, 10.5)
+    server.request_clock = FakeClock(0.0)
+    reply = request(server, "POST", "/post", body={"a": 1})
+    assert reply.status == 408
+    assert reply.body == b"Request timeout."
+    assert reply.header("Connection") == "close"
+    assert echo.posts == []
+
+
+def test_a_post_complete_before_the_session_deadline_is_routed(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    server.session_deadline = 10.0
+    server.session_clock = FakeClock(9.0, 9.5)
+    server.request_clock = FakeClock(0.0)
+    assert request(server, "POST", "/post", body={"a": 1}).status == 200
+    assert echo.posts == [{"a": 1}]
+
+
+class DripSocket:
+    """A client that sends the start of a POST, then one byte for each read."""
+
+    def __init__(self) -> None:
+        self.data = bytearray(
+            f"POST /post HTTP/1.1\r\nHost: {RP_ID}\r\nX-Slow: ".encode()
+        )
+
+    def settimeout(self, value: float) -> None:
+        pass
+
+    def makefile(self, mode: str, size: int = -1) -> io.BytesIO:
+        return io.BytesIO()
+
+    def recv_into(self, buffer: Any) -> int:
+        chunk = bytes(self.data[:1]) or b"a"
+        del self.data[:1]
+        buffer[:1] = chunk
+        return 1
+
+    def sendall(self, data: bytes) -> None:
+        pass
+
+
+def test_serve_until_returns_by_the_session_deadline_plus_one_poll(
+    server: LocalServer, echo: EchoSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A slow client connects 1 s before the session deadline and sends one
+    # byte for each read; each clock call is 0.1 s. Without the session
+    # deadline the request would run to `REQUEST_LIMIT`.
+    now = [1.9]
+
+    def clock() -> float:
+        now[0] += 0.1
+        return now[0]
+
+    accepted: list[float] = []
+
+    def handle_request() -> None:
+        if not accepted:
+            accepted.append(now[0])
+            server.finish_request(cast(socket.socket, DripSocket()), LOOPBACK_CLIENT)
+        else:
+            now[0] += POLL
+
+    server.request_clock = clock
+    monkeypatch.setattr(server, "handle_request", handle_request)
+    assert server.serve_until(lambda: False, 3.0, clock) is False
+    assert accepted == [pytest.approx(2.0)]
+    assert now[0] <= 3.0 + POLL
+    assert echo.posts == []
 
 
 # --- The serve loop -----------------------------------------------------------
