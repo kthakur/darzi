@@ -13,15 +13,32 @@ gate: the real gate is the passphrase of the owner's key.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from darzi.config import Approval
-from darzi.facts.check import RunFiles
-from darzi.facts.repo import InputError
+from darzi.facts.check import (
+    CHECK_REPORT,
+    RunFiles,
+    check,
+    load_run,
+    require_selection_keys,
+)
+from darzi.facts.check_meta import load_open_questions
+from darzi.facts.repo import InputError, load_master, load_rules
+from darzi.facts.report import report_data
+from darzi.facts.selection import (
+    check_selection,
+    is_approved,
+    load_selection,
+    selection_hash,
+)
+from darzi.facts.validate import Finding
 from darzi.paths import is_file
 from darzi.runs.passkey import (
     Assertion,
@@ -38,11 +55,14 @@ from darzi.runs.signing import (
     key_path,
     record_bytes,
     run_target,
+    selection_record,
+    selection_target,
     settings_problem,
     sig_path,
     sign_record,
     verify_approval,
 )
+from darzi.schemas import SELECTION, load_schema
 
 Ask = Callable[[str], str]
 
@@ -308,6 +328,125 @@ def run_is_approved(
         content_hash(run.tailored, run.letter),
         target_path=run_dir,
     )
+
+
+# --- The checks before an approval --------------------------------------------
+
+
+class CheckFailed(InputError):
+    """A target has errors of `facts check`. `report` and `findings` show them."""
+
+    def __init__(
+        self, message: str, report: dict[str, Any], findings: list[Finding]
+    ) -> None:
+        """Keep the report and the findings with the message."""
+        super().__init__(message)
+        self.report = report
+        self.findings = findings
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """A target that passed the checks of `facts approve`, ready for the review.
+
+    `kind` is "run" or "selection". `target` and `record` are the `target` of
+    the approval record and its path. `digest` is the content hash of the
+    loaded data from which `text` (the review text) was made. `warnings` is
+    the count of warnings of `facts check` (runs only). `approved` is True when
+    a valid approval of this content exists already (selections only: the
+    run path of `facts approve` does not test it).
+    """
+
+    kind: str
+    path: Path
+    target: str
+    record: Path
+    digest: str
+    text: str
+    warnings: int = 0
+    approved: bool = False
+
+
+def prepare_selection(repo: Path, settings: Approval, path: Path) -> Prepared:
+    """Run the checks of `facts approve` on the selection `path`.
+
+    Raise CheckFailed when the selection has errors, and InputError when a file
+    cannot be read. The caller has checked that `path` is in the data root.
+    """
+    selection = load_selection(path)
+    master = load_master(repo)
+    rules = load_rules(repo)
+    require_selection_keys(rules)
+    findings = check_selection(
+        selection, load_schema(SELECTION), master, rules, load_open_questions(repo)
+    )
+    if any(f.severity == "error" for f in findings):
+        raise CheckFailed(
+            "the selection has errors. Correct them, then approve.",
+            report_data("approve", path, findings),
+            findings,
+        )
+    if is_approved(repo, settings, path, selection).approved:
+        # The review text is not made: nothing is left to approve.
+        text, approved = "", True
+    else:
+        text, approved = selection_text(selection, master), False
+    return Prepared(
+        kind="selection",
+        path=path,
+        target=selection_target(path),
+        record=selection_record(path),
+        digest=selection_hash(selection),
+        text=text,
+        approved=approved,
+    )
+
+
+def prepare_run(repo: Path, run_dir: Path) -> Prepared:
+    """Run the checks of `facts approve` on the run folder `run_dir`.
+
+    Write `check.json` of the run, as `facts check` does. Raise CheckFailed
+    when `facts check` finds errors, and InputError when the review cannot show
+    a part of `tailored.json` or a file cannot be read. The caller has checked
+    that `run_dir` is in the data root. The hash comes from the same loaded
+    data as the review text.
+    """
+    run = load_run(run_dir)
+    findings = check(
+        run, load_rules(repo), load_master(repo), load_open_questions(repo)
+    )
+    report = report_data("check", run_dir, findings)
+    (run_dir / CHECK_REPORT).write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    if report["errors"]:
+        raise CheckFailed(
+            "facts check found errors. Correct them, then approve.", report, findings
+        )
+    hidden = unreviewable(run.tailored)
+    if hidden:
+        raise InputError(
+            "the review cannot show these parts of tailored.json: "
+            + ", ".join(hidden)
+            + ". Remove them, then approve."
+        )
+    return Prepared(
+        kind="run",
+        path=run_dir,
+        target=run_target(run_dir),
+        record=run_dir / APPROVAL,
+        digest=content_hash(run.tailored, run.letter),
+        text=run_text(run),
+        warnings=report["warnings"],
+    )
+
+
+def current_digest(kind: str, path: Path) -> str:
+    """Return the content hash of the target `path` of `kind`, read now."""
+    if kind == "selection":
+        return selection_hash(load_selection(path))
+    run = load_run(path)
+    return content_hash(run.tailored, run.letter)
 
 
 # --- The signed record --------------------------------------------------------

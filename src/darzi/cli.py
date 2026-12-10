@@ -8,6 +8,7 @@ import argparse
 import datetime as dt
 import errno
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -40,12 +41,12 @@ from darzi.facts.repo import (
     load_rules,
     load_selections,
 )
+from darzi.facts.report import JSON_SCHEMA_VERSION, report_data
 from darzi.facts.rules import validate_rules
 from darzi.facts.selection import (
     check_selection,
     is_approved,
     load_selection,
-    selection_hash,
 )
 from darzi.facts.validate import Finding, validate
 from darzi.paths import exists, is_file
@@ -54,15 +55,22 @@ from darzi.render.pages import find_soffice, word_pages
 from darzi.render.port import Renderer, RenderError
 from darzi.runs.approve import (
     Ask,
+    CheckFailed,
     confirm,
     one_line,
+    passkey_blob,
+    prepare_run,
+    prepare_selection,
     record_and_sign,
     require_terminal,
-    run_text,
     safe,
-    selection_text,
     sign_problem,
-    unreviewable,
+)
+from darzi.runs.approve_server import (
+    APPROVE_PATH,
+    ID,
+    request_approval,
+    server_problem,
 )
 from darzi.runs.commit import CommitFailed, commit_run
 from darzi.runs.enroll import (
@@ -89,16 +97,11 @@ from darzi.runs.form import (
 from darzi.runs.localweb import LocalServer
 from darzi.runs.runs import (
     APPLICATIONS,
-    APPROVAL,
-    content_hash,
     new_run,
     print_settings,
     run_name,
 )
 from darzi.runs.signing import (
-    run_target,
-    selection_record,
-    selection_target,
     settings_problem,
     target_problem,
 )
@@ -109,7 +112,6 @@ from darzi.sourcing.model import FetchFailure
 from darzi.workflows import NAMES as WORKFLOWS
 from darzi.workflows import load_workflow
 
-JSON_SCHEMA_VERSION = 1
 # The time that `facts passkey enroll` waits for the phone, in seconds.
 PASSKEY_WAIT = 600.0
 
@@ -176,7 +178,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="the owner approves and signs a selection or a run",
     )
     approve_cmd.add_argument(
-        "target", type=Path, help="selections/<type>.yaml, or a run folder"
+        "target",
+        type=Path,
+        nargs="+",
+        help="selections/<type>.yaml, or a run folder (more than one with --request)",
+    )
+    approve_cmd.add_argument(
+        "--request",
+        action="store_true",
+        help=(
+            "no terminal: check the targets, start the approval server and print "
+            "one link for the owner's phone (needs [approval.passkey])"
+        ),
     )
     passkey_cmd = sub.add_parser(
         "passkey", help="the approval passkey of the owner (at a terminal only)"
@@ -284,7 +297,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command == "status":
         return _status(args.repo, args.json)
     if command == "approve":
-        return _approve(args.target, args.repo)
+        targets: list[Path] = args.target
+        if args.request:
+            return _approve_request(targets, args.repo, args.json)
+        if len(targets) != 1:
+            parser.error("facts approve takes one target; more only with --request")
+        return _approve(targets[0], args.repo)
     if command == "passkey":
         return _passkey_enroll(args.repo, args.test, args.json)
     if command == "render":
@@ -935,77 +953,57 @@ def approve_steps(target: Path, repo_arg: Path | None, ask: Ask, day: dt.date) -
 def _approve_selection(
     path: Path, repo: Path, settings: Approval, ask: Ask, day: dt.date
 ) -> int:
-    selection = load_selection(path)
-    master = load_master(repo)
-    rules = load_rules(repo)
-    require_selection_keys(rules)
-    findings = check_selection(
-        selection, load_schema(SELECTION), master, rules, load_open_questions(repo)
-    )
-    if any(f.severity == "error" for f in findings):
-        _print(_report_data("approve", path, findings), findings, False, str(path))
-        raise InputError("the selection has errors. Correct them, then approve.")
-    if is_approved(repo, settings, path, selection).approved:
+    try:
+        prepared = prepare_selection(repo, settings, path)
+    except CheckFailed as exc:
+        _print(exc.report, exc.findings, False, str(path))
+        raise
+    if prepared.approved:
         print(f"{_line(str(path))}: this content has a valid approval already.")
         return 0
-    print(selection_text(selection, master))
+    print(prepared.text)
     if not confirm(ask, _line(str(path))):
         print("Not approved. No file was written.")
         return 1
-    digest = selection_hash(selection)
     verdict = record_and_sign(
         repo,
         settings,
         "selection",
-        selection_target(path),
-        selection_record(path),
-        digest,
+        prepared.target,
+        prepared.record,
+        prepared.digest,
         day,
         target_path=path,
     )
-    _approved(path, day, digest, verdict.fingerprint)
+    _approved(path, day, prepared.digest, verdict.fingerprint)
     return 0
 
 
 def _approve_run(
     run_dir: Path, repo: Path, settings: Approval, ask: Ask, day: dt.date
 ) -> int:
-    run = load_run(run_dir)
-    findings = check(
-        run, load_rules(repo), load_master(repo), load_open_questions(repo)
-    )
-    report = _report_data("check", run_dir, findings)
-    (run_dir / CHECK_REPORT).write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
-    if report["errors"]:
-        _print(report, findings, False, str(run_dir))
-        raise InputError("facts check found errors. Correct them, then approve.")
-    hidden = unreviewable(run.tailored)
-    if hidden:
-        raise InputError(
-            "the review cannot show these parts of tailored.json: "
-            + ", ".join(hidden)
-            + ". Remove them, then approve."
-        )
-    print(run_text(run))
-    print(f"\nfacts check: 0 errors, {report['warnings']} warnings.")
+    try:
+        prepared = prepare_run(repo, run_dir)
+    except CheckFailed as exc:
+        _print(exc.report, exc.findings, False, str(run_dir))
+        raise
+    print(prepared.text)
+    print(f"\nfacts check: 0 errors, {prepared.warnings} warnings.")
     if not confirm(ask, f"the resume and the cover letter in {_line(str(run_dir))}"):
         print("Not approved. No file was written.")
         return 1
     # The hash comes from the same loaded data that the review showed.
-    digest = content_hash(run.tailored, run.letter)
     verdict = record_and_sign(
         repo,
         settings,
         "run",
-        run_target(run_dir),
-        run_dir / APPROVAL,
-        digest,
+        prepared.target,
+        prepared.record,
+        prepared.digest,
         day,
         target_path=run_dir,
     )
-    _approved(run_dir, day, digest, verdict.fingerprint)
+    _approved(run_dir, day, prepared.digest, verdict.fingerprint)
     return 0
 
 
@@ -1014,6 +1012,147 @@ def _approved(target: Path, day: dt.date, digest: str, key: str | None) -> None:
         f"Approved {_line(str(target))} on {day.isoformat()} "
         f"(sha256 {digest[:12]}, key {key})."
     )
+
+
+def _approve_request(targets: list[Path], repo_arg: Path | None, as_json: bool) -> int:
+    # No terminal test: the passkey on the owner's phone is the gate.
+    return approve_request_steps(targets, repo_arg, as_json, request_approval)
+
+
+RequestClient = Callable[[Path, list[str]], dict[str, Any]]
+
+
+def approve_request_steps(
+    targets: list[Path],
+    repo_arg: Path | None,
+    as_json: bool,
+    client: RequestClient,
+) -> int:
+    """Run `facts approve --request`: check the settings, send the targets.
+
+    The settings come only from `facts.toml`. Without `[approval.passkey]`, a
+    `credential_id` and exactly one passkey key of the signer in
+    `allowed_signers`, it refuses and starts no server. `client` sends the
+    target paths to the approval server (it starts one when none runs) and
+    returns the reply. Print the link, or each reason; return the exit code.
+    """
+    name = "facts approve --request"
+    try:
+        repo = find_repo(repo_arg)
+    except InputError as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        config = load_config(repo)
+    except InputError as exc:
+        print(f"{name}: {_line(str(exc))}", file=sys.stderr)
+        return 2
+    settings, passkey = config.approval, config.passkey
+    try:
+        if passkey is None:
+            raise InputError(
+                "the passkey path is off. The owner adds [approval.passkey] to "
+                "facts.toml, or approves with facts approve at a terminal"
+            )
+        if passkey.credential_id is None:
+            raise InputError(
+                "[approval.passkey] has no credential_id. The owner runs facts "
+                "passkey enroll first"
+            )
+        problem = settings_problem(repo, settings)
+        if problem:
+            raise InputError(f"{problem}. Fix facts.toml first")
+        passkey_blob(repo, settings, passkey.rp_id)
+        problems: list[str] = []
+        for target in targets:
+            kind = "selection" if is_file(target) else "run"
+            problem = target_problem(repo, kind, target)
+            if problem:
+                problems.append(problem)
+        if problems:
+            raise InputError(
+                "; ".join(problems) + ". Pass targets of this data root or --repo"
+            )
+        paths = [os.path.abspath(t) for t in targets]
+        reply = client(repo.resolve(), paths)
+    except InputError as exc:
+        print(f"{name}: {_line(str(exc).rstrip('.'))}.", file=sys.stderr)
+        return 1
+    return _print_request(name, passkey.rp_id, reply, as_json)
+
+
+def _print_request(name: str, rp_id: str, reply: dict[str, Any], as_json: bool) -> int:
+    rows: Any = reply.get("targets")
+    request_id: Any = reply.get("id")
+    expires_in: Any = reply.get("expires_in")
+    if reply.get("ok") is not True:
+        return _print_refused(name, reply, as_json)
+    good_id = request_id is None or (
+        isinstance(request_id, str) and ID.fullmatch(request_id) is not None
+    )
+    if not isinstance(rows, list) or not good_id or type(expires_in) is not int:
+        print(f"{name}: the approval server gave a bad reply.", file=sys.stderr)
+        return 1
+    targets: list[dict[str, Any]] = [r for r in rows if isinstance(r, dict)]
+    link = f"https://{rp_id}{APPROVE_PATH}{request_id}" if request_id else None
+    if as_json:
+        expires = None
+        if link is not None:
+            when = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
+            expires = when.isoformat(timespec="seconds")
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "link": link,
+            "request_id": request_id,
+            "expires": expires,
+            "targets": [
+                {
+                    "path": t.get("path"),
+                    "kind": t.get("kind"),
+                    "hash": t.get("hash"),
+                    "approved_already": t.get("approved_already") is True,
+                }
+                for t in targets
+            ],
+        }
+        _write_json(data)
+        return 0
+    for t in targets:
+        if t.get("approved_already") is True:
+            _write_line(f"{t.get('path')}: this content has a valid approval already.")
+    if link is not None:
+        print(link)
+    return 0
+
+
+def _print_refused(name: str, reply: dict[str, Any], as_json: bool) -> int:
+    error: Any = reply.get("error")
+    rows: Any = reply.get("targets")
+    targets: list[dict[str, Any]] = (
+        [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    )
+    refused = [t for t in targets if "reason" in t]
+    if as_json:
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "link": None,
+            "error": str(error or ""),
+            "targets": [
+                {k: t.get(k) for k in ("path", "kind", "reason")} for t in refused
+            ],
+        }
+        _write_json(data)
+    if error:
+        print(f"{name}: {_line(str(error).rstrip('.'))}.", file=sys.stderr)
+    for t in refused:
+        line = f"{name}: {t.get('path')}: {str(t.get('reason')).rstrip('.')}."
+        print(_line(line), file=sys.stderr)
+    print(
+        f"{name}: no request was made. Correct each target, then run the command "
+        "again.",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _passkey_enroll(repo_arg: Path | None, test: bool, as_json: bool) -> int:
@@ -1072,6 +1211,10 @@ def passkey_enroll_steps(
                 f"{problem or 'the [approval] settings are not complete'}. "
                 "Fix facts.toml first."
             )
+        # The approval server uses the same port.
+        problem = server_problem(repo)
+        if problem:
+            raise InputError(f"{problem}.")
         if test:
             if passkey.credential_id is None:
                 raise InputError(
@@ -1398,17 +1541,7 @@ def _print_runs(rows: list[RunRow], findings: list[Finding]) -> None:
     print(f"{len(rows)} run." if len(rows) == 1 else f"{len(rows)} runs.")
 
 
-def _report_data(command: str, target: Path, findings: list[Finding]) -> dict[str, Any]:
-    errors = sum(f.severity == "error" for f in findings)
-    return {
-        "schema_version": JSON_SCHEMA_VERSION,
-        "command": command,
-        "target": str(target),
-        "ok": errors == 0,
-        "errors": errors,
-        "warnings": len(findings) - errors,
-        "findings": [asdict(f) for f in findings],
-    }
+_report_data = report_data
 
 
 def _report(command: str, repo: Path, findings: list[Finding], as_json: bool) -> None:

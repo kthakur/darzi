@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>darzi: approve</title>
+<style nonce="{{nonce}}">
+body { font-family: system-ui, sans-serif; margin: 1.5rem auto; max-width: 48rem; padding: 0 1rem; line-height: 1.5; }
+button { font-size: 1.1rem; padding: 0.7rem 1.2rem; }
+.rule { border: 3px solid #b00; padding: 0.8rem; font-weight: bold; font-size: 1.1rem; }
+.target { border-top: 2px solid #444; margin-top: 2rem; padding-top: 1rem; }
+.unsigned { color: #555; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f4f4f4; padding: 0.7rem; font-size: 0.9rem; }
+.status { margin-top: 1rem; font-weight: bold; }
+</style>
+</head>
+<body>
+<main id="app" data-rp-id="{{rp_id}}" data-token="{{token}}" data-credential-id="{{credential_id}}" data-request="{{request}}">
+<h1>Approve</h1>
+<p class="rule">Approve on the phone only. Cancel each passkey prompt for this site on the desktop.</p>
+<p>Read each text. One tap signs one target with the passkey. The signature covers the text and the content hash.</p>
+{{#targets}}
+<section class="target" data-n="{{n}}" data-challenge="{{challenge}}" data-state="{{state}}">
+<h2>{{kind}}: {{name}}</h2>
+<p class="unsigned">Company: {{company}}<br>Role: {{role}}<br>(from run.yaml, not signed)</p>
+<p>Content hash (sha256): <code>{{hash}}</code></p>
+<pre>{{text}}</pre>
+<button type="button">Approve with passkey</button>
+<p class="status" role="status">{{result}}</p>
+</section>
+{{/targets}}
+</main>
+<script nonce="{{nonce}}">
+"use strict";
+(function () {
+  const app = document.getElementById("app");
+  const rpId = app.getAttribute("data-rp-id");
+  const token = app.getAttribute("data-token");
+  const credentialId = app.getAttribute("data-credential-id");
+  const request = app.getAttribute("data-request");
+
+  function toB64url(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let text = "";
+    for (let i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function fromB64url(text) {
+    const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(plain.length);
+    for (let i = 0; i < plain.length; i++) { bytes[i] = plain.charCodeAt(i); }
+    return bytes;
+  }
+
+  const sections = document.querySelectorAll("section.target");
+  sections.forEach(function (section) {
+    const button = section.querySelector("button");
+    const status = section.querySelector(".status");
+    const n = section.getAttribute("data-n");
+    const challenge = section.getAttribute("data-challenge");
+    if (section.getAttribute("data-state") !== "open") {
+      button.disabled = true;
+      return;
+    }
+    button.addEventListener("click", async function () {
+      let assertion;
+      button.disabled = true;
+      status.textContent = "Waiting for the passkey prompt.";
+      try {
+        assertion = await navigator.credentials.get({ publicKey: {
+          challenge: fromB64url(challenge),
+          rpId: rpId,
+          userVerification: "required",
+          allowCredentials: [{ type: "public-key", id: fromB64url(credentialId) }],
+          timeout: 300000
+        } });
+      } catch (error) {
+        // A cancel sends nothing, so the owner can tap again.
+        status.textContent = "Not signed (" + String(error && error.name) + "). Tap again to try again.";
+        button.disabled = false;
+        return;
+      }
+      try {
+        const response = assertion.response;
+        const body = {
+          token: token,
+          rawId: toB64url(assertion.rawId),
+          authenticatorData: toB64url(response.authenticatorData),
+          clientDataJSON: toB64url(response.clientDataJSON),
+          signature: toB64url(response.signature)
+        };
+        const reply = await fetch("/approve/" + request + "/" + n, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const result = await reply.json();
+        status.textContent = String(result.message);
+      } catch (error) {
+        status.textContent = "No answer from darzi (" + String(error && error.name) + "). Ask for a new link.";
+      }
+    });
+  });
+}());
+</script>
+</body>
+</html>
