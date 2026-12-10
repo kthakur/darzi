@@ -15,6 +15,13 @@ selection. darzi writes no file in the data root.
 Each session has one random challenge and one page token, and ends at the
 first POST with the good token: with a result or with the reason of the
 failure. A second POST is refused.
+
+The enroll session also has a one-time code of `CODE_DIGITS` digits. The
+terminal shows it next to the address; the page never has it. The owner types
+it on the phone, and the POST must carry it, so only the person at the
+terminal can enroll a passkey. A wrong or missing code gets 403 and the
+session stays open; after `MAX_CODE_TRIES` wrong codes the session ends with
+nothing made.
 """
 
 from __future__ import annotations
@@ -75,6 +82,7 @@ TEST_FINISH = "/test/finish"
 ENROLL_KEYS = frozenset(
     (
         "token",
+        "code",
         "rawId",
         "clientDataJSON",
         "authenticatorData",
@@ -85,7 +93,12 @@ ENROLL_KEYS = frozenset(
 TEST_KEYS = frozenset(
     ("token", "rawId", "authenticatorData", "clientDataJSON", "signature")
 )
+# The one-time code of an enroll session, and the wrong codes that end it.
+CODE_DIGITS = 6
+MAX_CODE_TRIES = 5
 DONE_ENROLL = "The passkey is made. Go back to the terminal."
+WRONG_CODE = "Wrong code. Type the code that the terminal shows, then send again."
+CODE_LIMIT = f"the code was wrong {MAX_CODE_TRIES} times"
 DONE_TEST = "The passkey signed the test record. Go back to the terminal."
 FAILED = "Not accepted. Go back to the terminal and run the command again."
 
@@ -195,20 +208,28 @@ def check_creation(
     return point, raw_id
 
 
+def new_code() -> str:
+    """Return a new random one-time code of `CODE_DIGITS` digits."""
+    return f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
+
+
 class EnrollSession:
-    """The enroll page: one challenge, one page token, one use.
+    """The enroll page: one challenge, one page token, one code, one use.
 
     `result` is set after a good creation response, `error` after a response
-    with the good token that fails a check. Each ends the session.
+    with the good token and code that fails a check, or after `MAX_CODE_TRIES`
+    wrong codes. Each ends the session.
     """
 
     def __init__(self, rp_id: str, signer: str, namespace: str) -> None:
-        """Make a new session with a random 32-byte challenge and a page token."""
+        """Make a new session: a random 32-byte challenge, a page token, a code."""
         self.rp_id = rp_id
         self.signer = signer
         self.namespace = namespace
         self.challenge = secrets.token_bytes(32)
         self.token = new_token()
+        self.code = new_code()
+        self.wrong_codes = 0
         self.result: Enrolled | None = None
         self.error: str | None = None
 
@@ -237,6 +258,14 @@ class EnrollSession:
             return json_response(403, {"ok": False, "message": "Forbidden."})
         if self.done():
             return json_response(409, {"ok": False, "message": "Already used."})
+        if not same_token(body.get("code"), self.code):
+            self.wrong_codes += 1
+            if self.wrong_codes >= MAX_CODE_TRIES:
+                self.error = CODE_LIMIT
+                return json_response(403, {"ok": False, "message": FAILED})
+            return json_response(
+                403, {"ok": False, "message": WRONG_CODE, "retry": True}
+            )
         try:
             _shape(body, ENROLL_KEYS)
             point, raw_id = check_creation(body, self.challenge, self.rp_id)

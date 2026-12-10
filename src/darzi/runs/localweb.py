@@ -16,15 +16,24 @@ The guards, before a route runs:
 A failed guard gives a fixed short text with no detail from the request. Each
 response has a strict Content-Security-Policy with a new nonce, and no cache.
 The server writes no log line. It is single-threaded: one request at a time.
+
+One request has at most `REQUEST_LIMIT` seconds from the accept, for all its
+reads, so a slow client cannot hold the server past the time limit of the
+session. A refused POST gets its reply with `Connection: close`; then the
+server closes its send side and reads (and drops) the rest of the body, at
+most `MAX_DRAIN` bytes in at most `DRAIN_TIMEOUT` seconds. So the client sees
+the refusal and not a connection reset.
 """
 
 from __future__ import annotations
 
 import html
 import http.server
+import io
 import json
 import re
 import secrets
+import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,8 +45,13 @@ BIND = "127.0.0.1"
 LOOPBACK = "127.0.0.1"
 # The largest POST body, in bytes.
 MAX_BODY = 64 * 1024
-# The socket timeout of one connection, in seconds.
+# The socket timeout of one read, in seconds.
 CONNECTION_TIMEOUT = 15
+# The time of all the reads of one request, from the accept, in seconds.
+REQUEST_LIMIT = 30.0
+# After a refused POST: the most bytes and seconds to read and drop.
+MAX_DRAIN = 1024 * 1024
+DRAIN_TIMEOUT = 2.0
 # The wait of one `handle_request()` call, in seconds.
 POLL = 1.0
 JSON_TYPE = "application/json"
@@ -158,12 +172,41 @@ def strict_json(data: bytes) -> dict[str, Any]:
     return result
 
 
+class _DeadlineReader(io.RawIOBase):
+    """The reads of one connection, each cut at the deadline of the request.
+
+    Before each `recv`, the socket timeout becomes the time that is left (at
+    most `CONNECTION_TIMEOUT`). At the deadline, a read raises TimeoutError.
+    """
+
+    def __init__(
+        self, sock: socket.socket, deadline: float, clock: Callable[[], float]
+    ) -> None:
+        super().__init__()
+        self.sock = sock
+        self.deadline = deadline
+        self.clock = clock
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise TimeoutError("the request took too long")
+        self.sock.settimeout(min(CONNECTION_TIMEOUT, left))
+        return self.sock.recv_into(buffer)
+
+
 class LocalServer(http.server.HTTPServer):
     """An HTTP server on 127.0.0.1:`port` for one page session.
 
     `rp_id` is the host name that the pages have. `notice` gets a short note
     for each request that the `Host` guard refuses, for the terminal.
+    `request_clock` measures the `REQUEST_LIMIT` of each request.
     """
+
+    request_clock: Callable[[], float] = staticmethod(time.monotonic)
 
     def __init__(
         self,
@@ -203,11 +246,21 @@ class GuardedHandler(http.server.BaseHTTPRequestHandler):
     server_version = "darzi"
     sys_version = ""
     protocol_version = "HTTP/1.0"
+    # The end of the time of this request (`REQUEST_LIMIT`), set in setup().
+    deadline: float = 0.0
 
     @property
     def local(self) -> LocalServer:
         """Return the server of this handler."""
         return cast(LocalServer, self.server)
+
+    def setup(self) -> None:
+        """Set up the connection; each read stops at the request deadline."""
+        super().setup()
+        clock = self.local.request_clock
+        self.deadline = clock() + REQUEST_LIMIT
+        raw = _DeadlineReader(self.connection, self.deadline, clock)
+        self.rfile = io.BufferedReader(raw)
 
     def log_message(self, format: str, *args: Any) -> None:
         """Write nothing: no request data goes to a log (design 5.6)."""
@@ -273,12 +326,42 @@ class GuardedHandler(http.server.BaseHTTPRequestHandler):
             status = 400 if body is None else 0
         if status or body is None:
             self.send_error(status or 400)
+            self._drain()
             return
         response = self.local.session.post(self.path, body)
         if response is None:
             self.send_error(404)
             return
         self._send(response)
+
+    def _drain(self) -> None:
+        """Close the send side, then read and drop the rest of the request.
+
+        A close with unread data gives the client a reset (RST) in place of
+        the reply. The drain stops at the end of the data, after `MAX_DRAIN`
+        bytes, after `DRAIN_TIMEOUT` seconds, or at the request deadline.
+        """
+        sock = self.connection
+        try:
+            self.wfile.flush()
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        clock = self.local.request_clock
+        end = min(clock() + DRAIN_TIMEOUT, self.deadline)
+        total = 0
+        try:
+            while total < MAX_DRAIN:
+                left = end - clock()
+                if left <= 0:
+                    return
+                sock.settimeout(left)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                total += len(chunk)
+        except OSError:
+            return
 
     def _body(self) -> dict[str, Any] | None:
         """Return the JSON object of the body, or None when a check fails."""

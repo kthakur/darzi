@@ -8,6 +8,7 @@
 <style nonce="{{nonce}}">
 body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 32rem; padding: 0 1rem; line-height: 1.5; }
 button { font-size: 1.1rem; padding: 0.7rem 1.2rem; }
+input { font-size: 1.3rem; padding: 0.4rem; width: 8ch; letter-spacing: 0.15em; }
 #status { margin-top: 1.5rem; font-weight: bold; }
 </style>
 </head>
@@ -17,6 +18,8 @@ button { font-size: 1.1rem; padding: 0.7rem 1.2rem; }
 <p>This page makes one passkey for darzi approvals on this device.
 The device asks for Face ID, Touch ID or the device passcode.</p>
 <p>Host: <code id="host"></code></p>
+<p><label for="code">Code from the terminal:</label>
+<input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></p>
 <button id="make" type="button">Make the passkey</button>
 <p id="status" role="status"></p>
 </main>
@@ -29,6 +32,9 @@ The device asks for Face ID, Touch ID or the device passcode.</p>
   const rpId = app.getAttribute("data-rp-id");
   const token = app.getAttribute("data-token");
   const challenge = app.getAttribute("data-challenge");
+  const codeInput = document.getElementById("code");
+  // The passkey is made once. After a wrong code, only the POST is sent again.
+  let pending = null;
   document.getElementById("host").textContent = rpId;
 
   function toB64url(buffer) {
@@ -45,8 +51,33 @@ The device asks for Face ID, Touch ID or the device passcode.</p>
     return bytes;
   }
 
+  async function send(code) {
+    const reply = await fetch("/enroll/finish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ code: code }, pending))
+    });
+    const result = await reply.json();
+    status.textContent = String(result.message);
+    if (reply.status === 403 && result.retry === true) {
+      button.textContent = "Send the code again";
+      button.disabled = false;
+    }
+  }
+
   button.addEventListener("click", async function () {
+    const code = codeInput.value.trim();
+    if (!/^[0-9]{6}$/.test(code)) {
+      status.textContent = "Type the 6-digit code that the terminal shows.";
+      return;
+    }
     button.disabled = true;
+    if (pending !== null) {
+      try { await send(code); } catch (error) {
+        status.textContent = "The code was not sent (" + String(error && error.name) + "). Run the command again.";
+      }
+      return;
+    }
     status.textContent = "Waiting for the passkey prompt.";
     try {
       const credential = await navigator.credentials.create({ publicKey: {
@@ -67,7 +98,7 @@ The device asks for Face ID, Touch ID or the device passcode.</p>
         timeout: 300000
       } });
       const response = credential.response;
-      const body = {
+      pending = {
         token: token,
         rawId: toB64url(credential.rawId),
         clientDataJSON: toB64url(response.clientDataJSON),
@@ -75,13 +106,7 @@ The device asks for Face ID, Touch ID or the device passcode.</p>
         publicKey: toB64url(response.getPublicKey()),
         publicKeyAlgorithm: response.getPublicKeyAlgorithm()
       };
-      const reply = await fetch("/enroll/finish", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      const result = await reply.json();
-      status.textContent = String(result.message);
+      await send(code);
     } catch (error) {
       status.textContent = "No passkey was made (" + String(error && error.name) + "). Run the command again.";
     }

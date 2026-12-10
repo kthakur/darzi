@@ -22,7 +22,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -34,7 +34,10 @@ from darzi.facts.check import load_run
 from darzi.facts.repo import InputError
 from darzi.runs import enroll, localweb, signing
 from darzi.runs.enroll import (
+    CODE_DIGITS,
+    CODE_LIMIT,
     ENROLL_FINISH,
+    MAX_CODE_TRIES,
     TEST_FINISH,
     EnrollSession,
     PasskeyTestSession,
@@ -165,6 +168,11 @@ def run(root: Path, test: bool = False, as_json: bool = False) -> int:
     return passkey_enroll_steps(root, test, as_json, DAY, clock=clock())
 
 
+def code_of(server: LocalServer) -> str:
+    """Return the one-time code of the enroll session: the owner reads it."""
+    return cast(EnrollSession, server.session).code
+
+
 def enroll_phone(
     pk: SoftPasskey, change: Callable[[bytes], dict[str, Any]] | None = None
 ) -> tuple[Phone, list[Reply]]:
@@ -175,7 +183,7 @@ def enroll_phone(
         values = page_values(request(server, "GET", "/enroll"))
         challenge = b64url_decode(values["challenge"])
         body = change(challenge) if change else pk.creation(challenge)
-        body = {"token": values["token"], **body}
+        body = {"token": values["token"], "code": code_of(server), **body}
         replies.append(request(server, "POST", ENROLL_FINISH, body=body))
 
     return phone, replies
@@ -268,7 +276,10 @@ def test_enroll_prints_the_line_the_fingerprint_and_the_id(
     before = files(root)
     assert run(root) == 0
     out = capsys.readouterr().out
+    [server] = servers
+    code = code_of(server)
     assert out.startswith(f"Open https://{RP_ID}/enroll on the phone and make")
+    assert out.splitlines()[0].endswith(f"Code: {code} (type it on the phone).")
     line = printed_line(out)
     assert line == allowed_signers_line(SIGNER, NAMESPACE, pk.point(), RP_ID)
     assert line.startswith(f'{SIGNER} namespaces="{NAMESPACE}" {KEY_TYPE} ')
@@ -281,7 +292,6 @@ def test_enroll_prints_the_line_the_fingerprint_and_the_id(
     assert replies[0].json()["ok"] is True
     # Nothing was written, and the server is closed.
     assert files(root) == before
-    [server] = servers
     assert server.socket.fileno() == -1
 
 
@@ -415,6 +425,7 @@ def test_a_refused_post_does_not_end_the_session_and_the_time_limit_does(
         values = page_values(request(server, "GET", "/enroll"))
         body = pk.creation(b64url_decode(values["challenge"]))
         body["token"] = values["token"]
+        body["code"] = code_of(server)
         replies.append(send(server, body))
 
     servers = with_phone(monkeypatch, phone)
@@ -463,7 +474,11 @@ def test_ctrl_c_stops_with_nothing_written(
 
 def test_a_second_post_after_a_success_is_refused(pk: SoftPasskey) -> None:
     session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
-    body = {"token": session.token, **pk.creation(session.challenge)}
+    body = {
+        "token": session.token,
+        "code": session.code,
+        **pk.creation(session.challenge),
+    }
     first = session.post(ENROLL_FINISH, body)
     assert first is not None and first.status == 200
     result = session.result
@@ -474,8 +489,10 @@ def test_a_second_post_after_a_success_is_refused(pk: SoftPasskey) -> None:
 
 def test_a_failed_post_ends_the_session(pk: SoftPasskey) -> None:
     session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
-    bad = {"token": session.token, **pk.creation(os.urandom(32))}
-    good = {"token": session.token, **pk.creation(session.challenge)}
+    bad = {"token": session.token, "code": session.code}
+    bad.update(pk.creation(os.urandom(32)))
+    good = {"token": session.token, "code": session.code}
+    good.update(pk.creation(session.challenge))
     first = session.post(ENROLL_FINISH, bad)
     assert first is not None and first.status == 400
     assert session.done() and session.result is None
@@ -489,6 +506,118 @@ def test_each_session_has_a_new_challenge_and_token() -> None:
     b = EnrollSession(RP_ID, SIGNER, NAMESPACE)
     assert len(a.challenge) == 32
     assert a.challenge != b.challenge and a.token != b.token
+
+
+# --- The one-time code --------------------------------------------------------
+
+
+def _with_code(session: EnrollSession, pk: SoftPasskey, code: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"token": session.token, **pk.creation(session.challenge)}
+    if code is not None:
+        body["code"] = code
+    return body
+
+
+def test_each_session_has_a_new_code_of_six_digits() -> None:
+    codes = {EnrollSession(RP_ID, SIGNER, NAMESPACE).code for _ in range(20)}
+    assert len(codes) > 1
+    assert all(len(c) == CODE_DIGITS and c.isascii() and c.isdigit() for c in codes)
+
+
+def test_the_code_is_never_in_the_page() -> None:
+    session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
+    srv = LocalServer(0, RP_ID, session)
+    try:
+        reply = request(srv, "GET", "/enroll")
+    finally:
+        srv.server_close()
+    assert reply.status == 200
+    assert session.code not in reply.text()
+    assert "code" not in page_values(reply)
+
+
+@pytest.mark.parametrize("code", ["wrong", "missing", "number", "padded"])
+def test_a_wrong_or_missing_code_is_refused_and_the_session_stays_open(
+    pk: SoftPasskey, code: str
+) -> None:
+    session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
+    given = {
+        "wrong": f"{(int(session.code) + 1) % 10**CODE_DIGITS:0{CODE_DIGITS}d}",
+        "missing": None,
+        "number": int(session.code),
+        "padded": session.code + " ",
+    }[code]
+    reply = session.post(ENROLL_FINISH, _with_code(session, pk, given))
+    assert reply is not None and reply.status == 403
+    data = json.loads(reply.body)
+    assert data["ok"] is False and data["retry"] is True
+    assert not session.done() and session.wrong_codes == 1
+    # The same passkey, now with the right code, is accepted.
+    good = session.post(ENROLL_FINISH, _with_code(session, pk, session.code))
+    assert good is not None and good.status == 200
+    assert session.result is not None
+
+
+def test_the_right_code_is_accepted(pk: SoftPasskey) -> None:
+    session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
+    reply = session.post(ENROLL_FINISH, _with_code(session, pk, session.code))
+    assert reply is not None and reply.status == 200
+    assert session.result is not None and session.wrong_codes == 0
+
+
+def test_the_code_comes_after_the_token(pk: SoftPasskey) -> None:
+    session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
+    body = {**_with_code(session, pk, "000000"), "token": "x"}
+    reply = session.post(ENROLL_FINISH, body)
+    assert reply is not None and reply.status == 403
+    assert session.wrong_codes == 0
+
+
+def test_five_wrong_codes_end_the_session(pk: SoftPasskey) -> None:
+    session = EnrollSession(RP_ID, SIGNER, NAMESPACE)
+    wrong = f"{(int(session.code) + 1) % 10**CODE_DIGITS:0{CODE_DIGITS}d}"
+    for n in range(1, MAX_CODE_TRIES):
+        reply = session.post(ENROLL_FINISH, _with_code(session, pk, wrong))
+        assert reply is not None and reply.status == 403
+        assert not session.done() and session.wrong_codes == n
+    last = session.post(ENROLL_FINISH, _with_code(session, pk, wrong))
+    assert last is not None and last.status == 403
+    assert "retry" not in json.loads(last.body)
+    assert session.done() and session.result is None
+    assert session.error == CODE_LIMIT
+    after = session.post(ENROLL_FINISH, _with_code(session, pk, session.code))
+    assert after is not None and after.status == 409
+    assert session.result is None
+
+
+def test_five_wrong_codes_print_no_line(
+    root: Path,
+    pk: SoftPasskey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    replies: list[Reply] = []
+
+    def phone(server: LocalServer) -> None:
+        values = page_values(request(server, "GET", "/enroll"))
+        body = pk.creation(b64url_decode(values["challenge"]))
+        code = code_of(server)
+        wrong = f"{(int(code) + 1) % 10**CODE_DIGITS:0{CODE_DIGITS}d}"
+        for _ in range(MAX_CODE_TRIES):
+            body = {**body, "token": values["token"], "code": wrong}
+            replies.append(request(server, "POST", ENROLL_FINISH, body=body))
+
+    with_phone(monkeypatch, phone)
+    before = files(root)
+    assert run(root) == 1
+    captured = capsys.readouterr()
+    assert [r.status for r in replies] == [403] * MAX_CODE_TRIES
+    assert "Line for allowed_signers" not in captured.out
+    assert KEY_TYPE not in captured.out + captured.err
+    assert captured.err.rstrip().endswith(
+        f"no passkey was made: {CODE_LIMIT}. Nothing was written."
+    )
+    assert files(root) == before
 
 
 def test_check_creation_returns_the_point_and_the_id(pk: SoftPasskey) -> None:
@@ -747,7 +876,11 @@ def test_the_test_record_is_never_an_approval(tmp_path: Path, pk: SoftPasskey) -
     loaded = load_run(run_dir)
     digest = content_hash(loaded.tailored, loaded.letter)
     settings = load_config(root).approval
-    for kind in ("run", "passkey-test"):
+    reasons = {
+        "run": "the approval record is not for a run",
+        "passkey-test": "'passkey-test' is not a kind of approval",
+    }
+    for kind, reason in reasons.items():
         verdict = verify_approval(
             root,
             settings,
@@ -758,6 +891,7 @@ def test_the_test_record_is_never_an_approval(tmp_path: Path, pk: SoftPasskey) -
             target_path=run_dir,
         )
         assert verdict.approved is False
+        assert verdict.reason == reason
     # Not even with the hash of the record in place of the content hash.
     verdict = verify_approval(
         root,
@@ -769,6 +903,7 @@ def test_the_test_record_is_never_an_approval(tmp_path: Path, pk: SoftPasskey) -
         target_path=run_dir,
     )
     assert verdict.approved is False
+    assert verdict.reason == reasons["run"]
 
 
 def test_each_test_record_has_a_new_nonce() -> None:

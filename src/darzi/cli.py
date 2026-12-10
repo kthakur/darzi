@@ -1104,9 +1104,14 @@ def passkey_enroll_steps(
         if test
         else (ENROLL_PATH, "make the passkey")
     )
+    code = (
+        f" Code: {session.code} (type it on the phone)."
+        if isinstance(session, EnrollSession)
+        else ""
+    )
     try:
         print(
-            f"Open https://{passkey.rp_id}{path} on the phone and {what}.",
+            f"Open https://{passkey.rp_id}{path} on the phone and {what}.{code}",
             file=sys.stderr if as_json else sys.stdout,
             flush=True,
         )

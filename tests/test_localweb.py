@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import inspect
 import re
+import socket
+import threading
 from collections.abc import Iterator
 from importlib import resources
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -18,7 +20,11 @@ from darzi.runs import localweb
 from darzi.runs.enroll import EnrollSession
 from darzi.runs.localweb import (
     BIND,
+    CONNECTION_TIMEOUT,
+    DRAIN_TIMEOUT,
     MAX_BODY,
+    MAX_DRAIN,
+    REQUEST_LIMIT,
     LocalServer,
     Response,
     json_response,
@@ -29,7 +35,7 @@ from darzi.runs.localweb import (
 )
 
 from .passkey_fakes import ORIGIN, RP_ID
-from .web_client import page_values, parse, raw_exchange, request
+from .web_client import LOOPBACK_CLIENT, page_values, parse, raw_exchange, request
 
 
 class EchoSession:
@@ -252,9 +258,110 @@ def test_a_body_over_64_kib_is_refused(server: LocalServer, echo: EchoSession) -
     assert request(server, "POST", "/post", body=near).status == 200
 
 
+@pytest.mark.parametrize(
+    ("origin", "status"), [(ORIGIN, 400), (None, 403), ("https://evil.example", 403)]
+)
+def test_a_refused_large_body_gets_its_reply_not_a_reset(
+    server: LocalServer, echo: EchoSession, origin: str | None, status: int
+) -> None:
+    # The server refuses before it reads the body, then reads and drops the
+    # rest, so the client gets the reply with Connection: close.
+    big = {"a": "x" * (4 * MAX_BODY)}
+    reply = request(server, "POST", "/post", body=big, origin=origin)
+    assert reply.status == status
+    assert reply.header("Connection") == "close"
+    assert echo.posts == []
+
+
+def test_the_drain_limits() -> None:
+    assert MAX_DRAIN >= 4 * MAX_BODY + 1024
+    assert 0 < DRAIN_TIMEOUT < REQUEST_LIMIT
+
+
 def test_a_short_body_is_refused(server: LocalServer, echo: EchoSession) -> None:
     reply = request(server, "POST", "/post", data=b"{}", length="10", body=None)
     assert reply.status == 400 and echo.posts == []
+
+
+# --- The request deadline -----------------------------------------------------
+
+
+class FakeClock:
+    """A clock that gives each value of `times` once, then the last one."""
+
+    def __init__(self, *times: float) -> None:
+        self.times = list(times)
+
+    def __call__(self) -> float:
+        return self.times.pop(0) if len(self.times) > 1 else self.times[0]
+
+
+class FakeSocket:
+    """A socket that records each timeout and gives `data` to each read."""
+
+    def __init__(self, data: bytes = b"x") -> None:
+        self.data = data
+        self.timeouts: list[float] = []
+
+    def settimeout(self, value: float) -> None:
+        self.timeouts.append(value)
+
+    def recv_into(self, buffer: Any) -> int:
+        buffer[: len(self.data)] = self.data
+        return len(self.data)
+
+
+def test_each_read_waits_at_most_the_time_left() -> None:
+    sock = FakeSocket()
+    reader = localweb._DeadlineReader(  # pyright: ignore[reportPrivateUsage]
+        cast(socket.socket, sock), 30.0, FakeClock(0.0, 25.0, 29.5, 30.0)
+    )
+    buffer = bytearray(8)
+    assert reader.readinto(buffer) == 1
+    assert reader.readinto(buffer) == 1
+    assert reader.readinto(buffer) == 1
+    assert sock.timeouts == [CONNECTION_TIMEOUT, 5.0, 0.5]
+    with pytest.raises(TimeoutError):
+        reader.readinto(buffer)
+    assert len(sock.timeouts) == 3
+
+
+def test_a_slow_request_ends_at_the_request_deadline(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    # The client sends a part of the request and then nothing. The first read
+    # is at 0 s, the next one after the limit: the server closes the
+    # connection with no reply and no route runs. No real wait.
+    clock = FakeClock(0.0, 0.0, REQUEST_LIMIT + 1)
+    server.request_clock = clock
+    ours, theirs = socket.socketpair()
+    ours.sendall(f"POST /post HTTP/1.1\r\nHost: {RP_ID}\r\nOrig".encode())
+
+    def handle() -> None:
+        try:
+            server.finish_request(theirs, LOOPBACK_CLIENT)
+        finally:
+            server.shutdown_request(theirs)
+
+    handler = threading.Thread(target=handle)
+    handler.start()
+    ours.settimeout(10)
+    received = ours.recv(65536)
+    handler.join(10)
+    ours.close()
+    assert not handler.is_alive()
+    assert received == b""
+    assert echo.posts == []
+    assert clock.times == [REQUEST_LIMIT + 1]
+
+
+def test_the_request_deadline_starts_at_the_accept(
+    server: LocalServer, echo: EchoSession
+) -> None:
+    # A request that is complete before the limit is answered.
+    server.request_clock = FakeClock(100.0, 100.0 + REQUEST_LIMIT - 1)
+    assert request(server, "POST", "/post", body={"a": 1}).status == 200
+    assert echo.posts == [{"a": 1}]
 
 
 # --- The serve loop -----------------------------------------------------------
