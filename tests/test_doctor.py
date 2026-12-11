@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import base64
 import builtins
+import http.server
 import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -38,14 +40,24 @@ from darzi.doctor import (
 )
 from darzi.render import pages
 from darzi.render.port import RenderError
+from darzi.runs.approve_lock import (
+    LockInfo,
+    lock_path,
+    make_control,
+    remove_control,
+    take_lock,
+)
+from darzi.runs.passkey import KEY_TYPE, allowed_signers_line, b64url, fingerprint
 from darzi.runs.signing import SSH_KEYGEN
 
 from .conftest import DATA
+from .passkey_fakes import RP_ID, SoftPasskey
 
 BLOB = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519 synthetic key").decode()
 FP = key_fingerprint(BLOB) or ""
 OTHER_BLOB = base64.b64encode(b"another synthetic key").decode()
 OTHER_FP = key_fingerprint(OTHER_BLOB) or ""
+TAILSCALE = Path("/fake/tailscale")
 COMMIT = "950b700" + "a" * 33
 NEWER = "1234567" + "b" * 33
 NAMES = [
@@ -55,6 +67,7 @@ NAMES = [
     "approval settings",
     "allowed_signers",
     "ssh-keygen",
+    "OpenSSH version",
     "key file",
     "key fingerprint",
     "key passphrase",
@@ -131,6 +144,7 @@ class Setup:
             ),
             "agent": (1, "The agent has no identities.\n", ""),
             "records": (0, '{"resumes": []}', ""),
+            "tailscale": (0, "{}", ""),
         }
         self.tags: list[dict[str, Any]] = [
             {"name": "v1.1.0", "commit": {"sha": COMMIT}},
@@ -140,6 +154,7 @@ class Setup:
         self.health = httpx.Response(200, json={"status": "healthy"})
         self.addresses = ["127.0.0.1", "::1"]
         self.soffice: Path | None = Path("/fake/soffice")
+        self.tailscale: Path | None = TAILSCALE
 
     def signers(self, text: str) -> None:
         (self.root / "allowed_signers").write_text(text, encoding="utf-8")
@@ -159,6 +174,8 @@ class Setup:
             kind = "passphrase"
         elif argv[0] == doctor.SSH_ADD:
             kind = "agent"
+        elif argv[0] == str(TAILSCALE):
+            kind = "tailscale"
         else:
             kind = "records"
         answer = self.answers[kind]
@@ -181,6 +198,7 @@ class Setup:
             transport=httpx.MockTransport(self.handle),
             resolver=self.resolve,
             find_soffice=lambda: self.soffice,
+            find_tailscale=lambda: self.tailscale,
         )
 
     def doctor(self, offline: bool = False) -> dict[str, Check]:
@@ -217,7 +235,7 @@ def test_the_text_output_and_exit_code_0(
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == len(NAMES) + 1
     assert lines[0].startswith(f"ok   versions: darzi {__version__}, Python ")
-    assert lines[-1] == "facts doctor: 19 checks, 0 WARN, 0 FAIL."
+    assert lines[-1] == "facts doctor: 20 checks, 0 WARN, 0 FAIL."
 
 
 def test_a_fail_gives_exit_code_1_and_json(
@@ -243,7 +261,7 @@ def test_a_warning_keeps_exit_code_0(
     assert cli._doctor(setup.root, True, False, setup.tools()) == 0  # pyright: ignore[reportPrivateUsage]
     out = capsys.readouterr().out
     assert "WARN release tags: not checked: --offline" in out
-    assert "facts doctor: 19 checks, 1 WARN, 0 FAIL." in out
+    assert "facts doctor: 20 checks, 1 WARN, 0 FAIL." in out
 
 
 def test_no_data_root_is_invalid_input(
@@ -487,7 +505,9 @@ def test_a_run_signed_by_another_key_warns(setup: Setup) -> None:
     link.symlink_to(runs / "2026-09-14-globex-ux-designer" / "manifest.json")
     check = setup.doctor()["signer history"]
     assert check.status == WARN
-    assert check.detail.startswith("1 signed run(s) name a different key")
+    assert check.detail.startswith(
+        "1 signed run(s) name a key that allowed_signers does not list"
+    )
 
 
 def test_ssh_keygen_absent_fails(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -623,7 +643,7 @@ def test_an_unexpected_exception_is_one_fail_line(
     [office] = [line for line in lines if " LibreOffice: " in line]
     assert office.startswith("FAIL LibreOffice: the check stopped with RuntimeError.")
     assert any(line.startswith("ok   form settings:") for line in lines)
-    assert lines[-1] == "facts doctor: 19 checks, 0 WARN, 1 FAIL."
+    assert lines[-1] == "facts doctor: 20 checks, 0 WARN, 1 FAIL."
 
 
 def test_the_list_runner_refuses_each_other_tool(setup: Setup) -> None:
@@ -783,3 +803,818 @@ def test_the_synthetic_data_root_runs_offline(
     out = capsys.readouterr().out
     assert "FAIL key file: no key at /nonexistent/darzi-test/approval_key" in out
     assert "FAIL renderer settings:" in out
+
+
+# --- The passkey path (design 5.7) ---------------------------------------------------
+
+PASSKEY_NAMES = [
+    *NAMES[: NAMES.index("signer history") + 1],
+    "passkey settings",
+    "passkey port",
+    "Tailscale Serve",
+    *NAMES[NAMES.index("signer history") + 1 :],
+]
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+    return port
+
+
+class PasskeySetup:
+    """The synthetic data root of `Setup` with `[approval.passkey]` and its key."""
+
+    def __init__(self, base: Setup, pk: SoftPasskey) -> None:
+        self.base = base
+        self.pk = pk
+        self.port = _free_port()
+        self.line = allowed_signers_line("owner", "darzi-approval", pk.point(), RP_ID)
+        self.fp = fingerprint(pk.blob())
+        self.table()
+        self.signers(f'owner namespaces="darzi-approval" ssh-ed25519 {BLOB} test\n')
+        base.answers["tailscale"] = (
+            0,
+            self.status(f"http://127.0.0.1:{self.port}"),
+            "",
+        )
+
+    def table(self, text: str | None = None) -> None:
+        if text is None:
+            text = (
+                f'rp_id = "{RP_ID}"\nport = {self.port}\n'
+                f'credential_id = "{b64url(self.pk.credential_id)}"\n'
+            )
+        self.base.toml()
+        with (self.base.root / "facts.toml").open("a", encoding="utf-8") as f:
+            f.write(f"\n[approval.passkey]\n{text}")
+
+    def signers(self, text: str, passkey: bool = True) -> None:
+        self.base.signers(text + (self.line + "\n" if passkey else ""))
+
+    def status(self, proxy: str, host: str = RP_ID) -> str:
+        web = {f"{host}:443": {"Handlers": {"/": {"Proxy": proxy}}}}
+        return json.dumps({"TCP": {"443": {"HTTPS": True}}, "Web": web})
+
+    def doctor(self) -> dict[str, Check]:
+        checks = run_doctor(self.base.root, True, self.base.tools())
+        assert [c.name for c in checks] == PASSKEY_NAMES
+        return {c.name: c for c in checks}
+
+
+@pytest.fixture(scope="module")
+def pk() -> SoftPasskey:
+    return SoftPasskey()
+
+
+# The real `connect` of a socket, before the autouse `no_network` fixture
+# replaces it. Only `loopback_connect` uses it.
+_REAL_CONNECT = socket.socket.connect
+LOOPBACK_HOSTS = ("127.0.0.1", "::1")
+
+
+@pytest.fixture
+def loopback_connect(
+    monkeypatch: pytest.MonkeyPatch, no_network: list[str]
+) -> list[tuple[str, int]]:
+    """Let a socket connect to 127.0.0.1 and ::1 only; return the list of them.
+
+    The port check of doctor connects to these two addresses (see
+    `doctor.port_is_free`). Each other address still fails the test, as with
+    the `no_network` fixture.
+    """
+    seen: list[tuple[str, int]] = []
+
+    def connect(sock: socket.socket, address: Any) -> None:
+        host, port = address[0], address[1]
+        if host not in LOOPBACK_HOSTS:
+            no_network.append("connect")
+            raise AssertionError(f"network call: connect to {host}")
+        seen.append((host, port))
+        _REAL_CONNECT(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    return seen
+
+
+@pytest.fixture
+def ps(
+    setup: Setup, pk: SoftPasskey, loopback_connect: list[tuple[str, int]]
+) -> PasskeySetup:
+    return PasskeySetup(setup, pk)
+
+
+def test_no_passkey_table_adds_no_passkey_check(setup: Setup) -> None:
+    names = [c.name for c in run_doctor(setup.root, True, setup.tools())]
+    assert not {"passkey settings", "passkey port", "Tailscale Serve"} & set(names)
+    assert not [a for a, _ in setup.calls if a[0] == str(TAILSCALE)]
+
+
+def test_each_check_is_ok_with_a_good_passkey_set_up(ps: PasskeySetup) -> None:
+    checks = ps.doctor()
+    assert {c.status for n, c in checks.items() if n != "release tags"} == {OK}, checks
+    signers = checks["allowed_signers"].detail
+    assert signers.startswith("2 keys for 'owner' in the namespace 'darzi-approval'")
+    assert f"ssh-ed25519 {FP}" in signers
+    assert f"{KEY_TYPE} {ps.fp} (the passkey)" in signers
+    assert ps.fp in checks["passkey settings"].detail
+    assert checks["passkey port"].detail == f"127.0.0.1:{ps.port} is free"
+    assert checks["Tailscale Serve"].detail == (
+        f"https://{RP_ID} forwards to http://127.0.0.1:{ps.port}"
+    )
+
+
+def test_the_tailscale_call_reads_only(ps: PasskeySetup) -> None:
+    ps.doctor()
+    [(args, timeout)] = [c for c in ps.base.calls if c[0][0] == str(TAILSCALE)]
+    assert args == [str(TAILSCALE), "serve", "status", "--json"]
+    assert 0 < timeout <= doctor.PROGRAM_TIMEOUT
+
+
+def test_the_tailscale_call_cannot_prompt(
+    ps: PasskeySetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def spy(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((args, kwargs))
+        argv = list(args)
+        return subprocess.CompletedProcess(argv, *ps.base.run(argv, kwargs["timeout"]))
+
+    monkeypatch.setattr(doctor.subprocess, "run", spy)
+    tools = ps.base.tools(run=run_program)
+    checks = {c.name: c for c in run_doctor(ps.base.root, True, tools)}
+    assert checks["Tailscale Serve"].status == OK
+    [(args, kwargs)] = [c for c in calls if c[0][0] == str(TAILSCALE)]
+    assert os.path.isabs(args[0]) and "-Y" not in args
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["start_new_session"] is True
+    assert "shell" not in kwargs and "env" not in kwargs
+
+
+def test_find_tailscale_uses_only_the_fixed_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "tailscale"
+    monkeypatch.setattr(doctor, "TAILSCALE_PATHS", (tmp_path / "none", program))
+    assert doctor.find_tailscale() is None
+    program.write_text("", encoding="utf-8")
+    assert doctor.find_tailscale() == program
+    assert all(p.is_absolute() for p in doctor.TAILSCALE_PATHS)
+
+
+# The two-key rule of allowed_signers (design 5.7) -----------------------------------
+
+
+def test_two_key_file_keys_and_a_passkey_warn(ps: PasskeySetup) -> None:
+    ps.signers(f"owner ssh-ed25519 {BLOB}\nowner ssh-ed25519 {OTHER_BLOB}\n")
+    check = ps.doctor()["allowed_signers"]
+    assert check.status == WARN and "Keep only one key file key" in check.detail
+
+
+def test_two_passkey_keys_warn_and_the_passkey_settings_fail(
+    ps: PasskeySetup,
+) -> None:
+    second = allowed_signers_line(
+        "owner", "darzi-approval", SoftPasskey().point(), RP_ID
+    )
+    ps.signers(f"owner ssh-ed25519 {BLOB}\n{second}\n")
+    checks = ps.doctor()
+    assert checks["allowed_signers"].status == WARN
+    assert "Keep only one passkey key" in checks["allowed_signers"].detail
+    assert checks["passkey settings"].status == FAIL
+    assert "more than one passkey key" in checks["passkey settings"].detail
+
+
+def test_a_passkey_key_for_another_rp_id_is_not_the_passkey(
+    ps: PasskeySetup,
+) -> None:
+    other = SoftPasskey(rp_id="other.example.com")
+    line = allowed_signers_line(
+        "owner", "darzi-approval", other.point(), "other.example.com"
+    )
+    ps.signers(f"owner ssh-ed25519 {BLOB}\n{line}\n", passkey=False)
+    checks = ps.doctor()
+    assert checks["allowed_signers"].status == WARN
+    assert "Keep only one key file key" in checks["allowed_signers"].detail
+    assert checks["passkey settings"].status == FAIL
+    assert "no passkey key" in checks["passkey settings"].detail
+
+
+def test_a_passkey_key_without_the_passkey_table_is_a_second_key(
+    setup: Setup, pk: SoftPasskey
+) -> None:
+    line = allowed_signers_line("owner", "darzi-approval", pk.point(), RP_ID)
+    setup.signers(f"owner ssh-ed25519 {BLOB}\n{line}\n")
+    check = setup.doctor()["allowed_signers"]
+    assert check.status == WARN and "Keep only one key file key" in check.detail
+
+
+def test_parse_allowed_signers_gives_the_type_and_application(
+    pk: SoftPasskey,
+) -> None:
+    line = allowed_signers_line("owner", "darzi-approval", pk.point(), RP_ID)
+    [one, two] = parse_allowed_signers(f"owner ssh-ed25519 {BLOB}\n{line}\n")
+    assert (one.key_type, one.application) == ("ssh-ed25519", None)
+    assert (two.key_type, two.application) == (KEY_TYPE, RP_ID)
+    assert two.fingerprint == fingerprint(pk.blob())
+
+
+# The passkey settings ----------------------------------------------------------------
+
+
+def test_no_passkey_line_fails(ps: PasskeySetup) -> None:
+    ps.signers(f"owner ssh-ed25519 {BLOB}\n", passkey=False)
+    checks = ps.doctor()
+    assert checks["passkey settings"].status == FAIL
+    assert "no passkey key" in checks["passkey settings"].detail
+    assert checks["allowed_signers"].status == OK
+
+
+def test_no_credential_id_fails(ps: PasskeySetup) -> None:
+    ps.table(f'rp_id = "{RP_ID}"\nport = {ps.port}\n')
+    check = ps.doctor()["passkey settings"]
+    assert check.status == FAIL and "facts passkey enroll" in check.detail
+
+
+def test_a_bad_passkey_setting_stops_doctor_as_a_bad_facts_toml(
+    ps: PasskeySetup, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ps.table(f'rp_id = "https://{RP_ID}"\nport = {ps.port}\n')
+    assert cli._doctor(ps.base.root, True, False, ps.base.tools()) == 2  # pyright: ignore[reportPrivateUsage]
+    assert "rp_id" in capsys.readouterr().err
+
+
+# The port ----------------------------------------------------------------------------
+
+
+def test_a_port_that_another_program_uses_warns(ps: PasskeySetup) -> None:
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", ps.port))
+        other.listen(1)
+        check = ps.doctor()["passkey port"]
+    assert check.status == WARN and "another program" in check.detail
+
+
+def test_a_port_that_the_darzi_approval_server_uses_is_ok(ps: PasskeySetup) -> None:
+    root = ps.base.root
+    lock = take_lock(root)
+    assert lock is not None
+    control, control_path = make_control()
+    try:
+        with socket.socket() as web:
+            web.bind(("127.0.0.1", ps.port))
+            web.listen(1)
+            lock.write_info(LockInfo(os.getpid(), ps.port, control_path))
+            check = ps.doctor()["passkey port"]
+            assert check.status == OK
+            assert f"darzi approval server (process {os.getpid()})" in check.detail
+            # The server of the lock file runs on another port: not darzi's port.
+            lock.write_info(LockInfo(os.getpid(), ps.port + 1, control_path))
+            assert ps.doctor()["passkey port"].status == WARN
+    finally:
+        control.close()
+        remove_control(control_path)
+        lock.release()
+        lock_path(root).unlink(missing_ok=True)
+
+
+def test_port_is_free_binds_loopback_and_connects_only_to_loopback(
+    monkeypatch: pytest.MonkeyPatch, loopback_connect: list[tuple[str, int]]
+) -> None:
+    seen: list[tuple[str, Any]] = []
+    real = socket.socket
+
+    class Spy(real):
+        def bind(self, address: Any) -> None:
+            seen.append(("bind", address))
+            super().bind(address)
+
+        def connect(self, address: Any) -> None:
+            seen.append(("connect", address[:2]))
+            super().connect(address)
+
+        def send(self, *args: Any, **kwargs: Any) -> int:
+            raise AssertionError("doctor must send no data")
+
+        def sendall(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("doctor must send no data")
+
+    port = _free_port()
+    monkeypatch.setattr(doctor.socket, "socket", Spy)
+    assert doctor.port_is_free(port)
+    expected: list[tuple[str, Any]] = [
+        ("bind", ("127.0.0.1", port)),
+        ("connect", ("127.0.0.1", port)),
+    ]
+    if socket.has_ipv6:
+        expected.append(("connect", ("::1", port)))
+    assert seen == expected
+    assert loopback_connect == [a for k, a in expected if k == "connect"]
+
+
+def _ipv6_loopback() -> bool:
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+IPV6 = pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback")
+
+
+def _free_port_on_both() -> int:
+    """Return a port that is free on 127.0.0.1 and, with IPv6, on ::1."""
+    for _ in range(50):
+        port = _free_port()
+        if not _ipv6_loopback():
+            return port
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.bind(("::1", port))
+        except OSError:
+            continue
+        return port
+    raise AssertionError("no free port")
+
+
+@pytest.mark.parametrize(
+    ("family", "host"),
+    [
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET, "0.0.0.0"),
+        pytest.param(socket.AF_INET6, "::1", marks=IPV6),
+        pytest.param(socket.AF_INET6, "::", marks=IPV6),
+    ],
+)
+@pytest.mark.usefixtures("loopback_connect")
+def test_port_is_free_sees_a_listener_on_each_loopback_address(
+    family: socket.AddressFamily, host: str
+) -> None:
+    port = _free_port_on_both()
+    assert doctor.port_is_free(port)
+    with socket.socket(family, socket.SOCK_STREAM) as other:
+        other.bind((host, port))
+        other.listen(1)
+        assert not doctor.port_is_free(port)
+    assert doctor.port_is_free(port)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", pytest.param("::1", marks=IPV6)])
+def test_a_listener_on_another_loopback_address_warns(
+    ps: PasskeySetup, host: str
+) -> None:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as other:
+        other.bind((host, ps.port))
+        other.listen(1)
+        check = ps.doctor()["passkey port"]
+    assert check.status == WARN and "another program" in check.detail
+
+
+def _time_wait_at(port: int, *, reuse: bool) -> None:
+    """Leave 127.0.0.1:`port` in TIME_WAIT, from a listener with `reuse` or not.
+
+    `reuse` sets SO_REUSEADDR. The accepted socket gets the option of the
+    listener, and it closes first, so it keeps `port` in TIME_WAIT.
+    """
+    with socket.socket() as server:
+        if reuse:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", port))
+        server.listen(1)
+        client = socket.socket()
+        client.connect(("127.0.0.1", port))
+        accepted, _ = server.accept()
+        accepted.close()
+        assert client.recv(1) == b""
+        client.close()
+    # A plain bind (no SO_REUSEADDR) now fails: the port is in TIME_WAIT.
+    with socket.socket() as plain, pytest.raises(OSError):
+        plain.bind(("127.0.0.1", port))
+
+
+def _server_can_bind(port: int) -> bool:
+    """Return True when the base class of the approval server binds `port` now."""
+    try:
+        server = http.server.HTTPServer(
+            ("127.0.0.1", port), http.server.BaseHTTPRequestHandler
+        )
+    except OSError:
+        return False
+    server.server_close()
+    return True
+
+
+class _SilentSocket:
+    """A socket whose bind passes and whose connect gets no answer in time."""
+
+    def __init__(self, *_args: Any) -> None:
+        self.timeout: float | None = None
+
+    def __enter__(self) -> _SilentSocket:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def setsockopt(self, *_args: Any) -> None:
+        return None
+
+    def bind(self, _address: Any) -> None:
+        return None
+
+    def settimeout(self, value: float) -> None:
+        self.timeout = value
+
+    def connect(self, _address: Any) -> None:
+        assert self.timeout == doctor.PORT_PROBE_TIMEOUT
+        raise TimeoutError
+
+
+def test_a_probe_with_no_answer_in_time_counts_as_a_listener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A busy program with a full queue does not answer: the port is in use.
+    monkeypatch.setattr(doctor.socket, "socket", _SilentSocket)
+    assert doctor._listener_at(socket.AF_INET, "127.0.0.1", 8765)  # pyright: ignore[reportPrivateUsage]
+    assert not doctor.port_is_free(8765)
+
+
+@pytest.mark.usefixtures("loopback_connect")
+def test_a_port_in_time_wait_is_free() -> None:
+    # The approval server (http.server.HTTPServer) sets SO_REUSEADDR, so its
+    # own TIME_WAIT connections have the option, on macOS and on Linux.
+    assert http.server.HTTPServer.allow_reuse_address
+    port = _free_port_on_both()
+    _time_wait_at(port, reuse=True)
+    assert doctor.port_is_free(port)
+    assert _server_can_bind(port)
+
+
+@pytest.mark.usefixtures("loopback_connect")
+def test_time_wait_without_reuse_gives_the_result_of_the_server_bind() -> None:
+    # On macOS the server can bind; on Linux it cannot (Linux needs
+    # SO_REUSEADDR on both sockets). port_is_free must agree on each system.
+    port = _free_port_on_both()
+    _time_wait_at(port, reuse=False)
+    assert doctor.port_is_free(port) == _server_can_bind(port)
+
+
+# Tailscale Serve ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "proxy", ["http://127.0.0.1:{port}", "127.0.0.1:{port}/", "{port}"]
+)
+def test_serve_to_the_port_is_ok(ps: PasskeySetup, proxy: str) -> None:
+    ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
+    assert ps.doctor()["Tailscale Serve"].status == OK
+
+
+def test_a_foreground_serve_to_the_port_is_ok(ps: PasskeySetup) -> None:
+    inner = json.loads(ps.status(f"http://127.0.0.1:{ps.port}"))
+    ps.base.answers["tailscale"] = (0, json.dumps({"Foreground": {"s1": inner}}), "")
+    assert ps.doctor()["Tailscale Serve"].status == OK
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "http://127.0.0.1:{other}",
+        "https+insecure://127.0.0.1:{port}",
+        "http://192.0.2.10:{port}",
+        "http://127.0.0.1:{port}/approve",
+        "http://127.0.0.1",
+        "{other}",
+        "http://[::1]:{port}",
+    ],
+)
+def test_serve_to_another_place_fails(ps: PasskeySetup, proxy: str) -> None:
+    text = proxy.format(port=ps.port, other=ps.port + 1)
+    ps.base.answers["tailscale"] = (0, ps.status(text), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == FAIL and "tailscale serve --bg" in check.detail
+
+
+@pytest.mark.parametrize("proxy", ["http://localhost:{port}", "localhost:{port}/"])
+def test_serve_to_localhost_fails_and_names_127_0_0_1(
+    ps: PasskeySetup, proxy: str
+) -> None:
+    ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == FAIL
+    assert "::1" in check.detail and f"Use 127.0.0.1:{ps.port}" in check.detail
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        {"Path": "/srv/www"},
+        {"Text": "hello"},
+        {"Text": "", "Path": "/x"},
+        {"Redirect": "https://example.com"},
+    ],
+)
+def test_a_root_handler_that_is_not_a_proxy_fails(
+    ps: PasskeySetup, handler: dict[str, str]
+) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/": handler}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    assert ps.doctor()["Tailscale Serve"].status == FAIL
+
+
+@pytest.mark.parametrize("key", ["Text", "Redirect", "Path"])
+def test_text_redirect_or_path_before_a_good_proxy_fails(
+    ps: PasskeySetup, key: str
+) -> None:
+    # Tailscale serves Text, then Redirect, then Path, then Proxy: the first
+    # non-empty one wins, so the proxy is never used.
+    root = {"Proxy": f"http://127.0.0.1:{ps.port}", key: "/x"}
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == FAIL, check
+    assert f"Tailscale serves the {key} of the path /" in check.detail
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"Text": "", "Redirect": "", "Path": ""},
+        {"AcceptAppCaps": ["example.com/cap/mon"]},
+        {"AcceptAppCaps": []},
+    ],
+)
+def test_empty_fields_or_app_caps_beside_a_good_proxy_are_ok(
+    ps: PasskeySetup, extra: dict[str, Any]
+) -> None:
+    # An empty string means "not set" in Tailscale; AcceptAppCaps only adds
+    # headers to the proxy request.
+    root = {"Proxy": f"http://127.0.0.1:{ps.port}", **extra}
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    assert ps.doctor()["Tailscale Serve"].status == OK
+
+
+def test_no_root_handler_fails(ps: PasskeySetup) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/other": {"Proxy": "http://127.0.0.1:1"}}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    assert ps.doctor()["Tailscale Serve"].status == FAIL
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "http://127.0.0.1:8080",
+        ["Proxy"],
+        None,
+        {"Proxy": 8080},
+        {"Proxy": None},
+        {"Proxy": ["http://127.0.0.1:8080"]},
+        {"Proxy": ""},
+        {},
+        {"Text": None},
+        {"Text": {}},
+        {"Path": None},
+        {"Path": {}},
+        {"Text": "hello", "Path": 1},
+        {"Proxy": "http://127.0.0.1:8765", "Text": 5},
+        {"Proxy": "http://127.0.0.1:8765", "Redirect": 1},
+        {"Proxy": "http://127.0.0.1:8765", "Path": None},
+        {"Proxy": "http://127.0.0.1:8765", "Unknown": 1},
+        {"Proxy": "http://127.0.0.1:8765", "proxy": "http://127.0.0.1:1"},
+        {"Proxy": "http://127.0.0.1:8765", "AcceptAppCaps": "x"},
+        {"Proxy": "http://127.0.0.1:8765", "AcceptAppCaps": [1]},
+        {"Redirect": None},
+        {"Text": "", "Redirect": "", "Path": ""},
+        {"AcceptAppCaps": []},
+    ],
+)
+def test_a_root_handler_of_an_unknown_shape_warns(ps: PasskeySetup, root: Any) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN, check
+    assert "doctor cannot tell" in check.detail
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "\u00b3",
+        "\u0663\u0660",
+        "http://127.0.0.1:\u00b3",
+        "127.0.0.1:\uff18\uff10",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1: 80",
+        "http://127.0.0.1:-1",
+        "http://127.0.0.1:{port}x",
+        "http://[::1",
+    ],
+)
+def test_a_proxy_port_that_is_not_ascii_digits_warns(
+    ps: PasskeySetup, proxy: str
+) -> None:
+    ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN, check
+    assert "doctor cannot tell" in check.detail
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "  8765",
+        "8765 ",
+        "//127.0.0.1:8765",
+        "http:127.0.0.1:8765",
+        "\ud800",
+        "h\x00ttp://127.0.0.1:8765",
+        "http://127.0.0.1:8765:8765",
+        "http://user@127.0.0.1:8765",
+        " http://127.0.0.1:8765",
+        "http://127.0.0.1:8765\n",
+        "http://127.0.0.1:8765 /",
+        "http://127.0.0.1\uff0e:8765",
+        "http://127.0.0.1:8765/ ",
+        "http://127.0.0.1:8765/\t",
+        "127.0.0.1:8765/ ",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:008765",
+        "99999",
+        "65536",
+        "0",
+        "008765",
+        "9" * 5000,
+        "http://127.0.0.1:" + "9" * 5000,
+        "http://.:8765",
+        "http://-:8765",
+        "http://[:]:8765",
+        "http://a..b:8765",
+        "http://-a.example:8765",
+        "http://a-.example:8765",
+        "http://" + "a" * 64 + ":8765",
+        "http://" + "a." * 127 + "a:8765",
+        "-8765",
+        "-8765/",
+    ],
+)
+def test_proxy_verdict_warns_on_a_malformed_address(proxy: str) -> None:
+    status, detail = doctor.proxy_verdict(proxy, 8765)
+    assert status == WARN, detail
+    assert "doctor cannot tell" in detail
+
+
+@pytest.mark.parametrize(
+    ("proxy", "status"),
+    [
+        ("8765", OK),
+        ("http://127.0.0.1:8765", OK),
+        ("http://127.0.0.1:8765/", OK),
+        ("127.0.0.1:8765", OK),
+        ("127.0.0.1:8765/", OK),
+        ("HTTP://127.0.0.1:8765", OK),
+        ("http://127.0.0.1:8766", FAIL),
+        ("http://127.0.0.2:8765", FAIL),
+        ("https://127.0.0.1:8765", FAIL),
+        ("http://127.0.0.1:8765/x", FAIL),
+        ("http://127.0.0.1:8765/?a=1", FAIL),
+        ("http://127.0.0.1:8765/#f", FAIL),
+        ("http://127.0.0.1", FAIL),
+        ("http://[::1]:8765", FAIL),
+        ("http://LOCALHOST:8765", FAIL),
+        ("http://127.0.0.1:65535", FAIL),
+        ("http://127.0.0.1:1", FAIL),
+        ("65535", FAIL),
+        ("1", FAIL),
+        ("http://[::ffff:127.0.0.1]:8765", FAIL),
+        ("http://a-b.example:8765", FAIL),
+        ("http://" + "a" * 63 + ":8765", FAIL),
+    ],
+)
+def test_proxy_verdict_on_a_well_formed_address(proxy: str, status: str) -> None:
+    assert doctor.proxy_verdict(proxy, 8765)[0] == status
+
+
+def test_proxy_verdict_never_raises_on_odd_digits() -> None:
+    assert doctor.proxy_verdict("\u00b3", 8080)[0] == WARN
+    assert doctor.proxy_verdict("8080", 8080)[0] == OK
+    assert doctor.proxy_verdict("8081", 8080)[0] == FAIL
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (0, "{}", ""),
+        (0, "", ""),
+        (0, "not json", ""),
+        (0, "[1, 2]", ""),
+        (0, json.dumps({"Web": {f"{RP_ID}:443": {"Handlers": []}}}), ""),
+        (0, json.dumps({"Web": {"other.example.com:443": {}}}), ""),
+        (1, "", "Tailscale is stopped.\n"),
+        ProgramFailed("/fake/tailscale gave no answer in 10 s"),
+    ],
+)
+def test_a_serve_status_that_doctor_cannot_read_warns(
+    ps: PasskeySetup, answer: Answer
+) -> None:
+    ps.base.answers["tailscale"] = answer
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN, check
+
+
+def test_no_tailscale_program_warns(ps: PasskeySetup) -> None:
+    ps.base.tailscale = None
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN and "no Tailscale program" in check.detail
+    assert not [a for a, _ in ps.base.calls if a[0] == str(TAILSCALE)]
+
+
+# The OpenSSH version -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("line", "status"),
+    [
+        ("OpenSSH_9.9p1, LibreSSL 3.3.6", OK),
+        ("OpenSSH_10.5p1, OpenSSL 3.5", OK),
+        ("OpenSSH_9.5p1", OK),
+        ("OpenSSH_9.4p1", WARN),
+        ("OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2", OK),
+        ("OpenSSH_for_Windows_8.1p1", WARN),
+        ("OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15", WARN),
+        ("OpenSSH_8.1p1", WARN),
+        ("no version here", WARN),
+    ],
+)
+def test_the_openssh_version_without_a_passkey(
+    setup: Setup, line: str, status: str
+) -> None:
+    setup.answers["version"] = (0, "", line + "\n")
+    check = setup.doctor()["OpenSSH version"]
+    assert check.status == status
+    if line.startswith("OpenSSH_9.2"):
+        assert "CRLF signature files are refused" in check.detail
+
+
+@pytest.mark.parametrize(
+    ("line", "status"),
+    [
+        ("OpenSSH_8.1p1", FAIL),
+        ("OpenSSH_8.2p1", WARN),
+        ("OpenSSH_9.4p1", WARN),
+        ("OpenSSH_9.9p1", OK),
+        ("OpenSSH_for_Windows_8.1p1", FAIL),
+        ("OpenSSH_for_Windows_9.5p1", OK),
+    ],
+)
+def test_the_openssh_version_with_a_passkey(
+    ps: PasskeySetup, line: str, status: str
+) -> None:
+    ps.base.answers["version"] = (0, "", line + "\n")
+    assert ps.doctor()["OpenSSH version"].status == status
+
+
+def test_openssh_version() -> None:
+    assert doctor.openssh_version("OpenSSH_9.2p1 Debian") == (9, 2)
+    assert doctor.openssh_version("OpenSSH_for_Windows_9.5p1, LibreSSL") == (9, 5)
+    assert doctor.openssh_version("OpenSSH_for_Windows_8.1p1") == (8, 1)
+    assert doctor.openssh_version(None) is None
+    assert doctor.openssh_version("OpenSSH_\uff11.\uff12") is None
+    assert doctor.openssh_version("OpenSSH_\u0669.\u0665p1") is None
+
+
+# The signer history ------------------------------------------------------------------
+
+
+def _signed(root: Path, name: str, fp: str) -> None:
+    run = root / "applications" / name
+    run.mkdir(parents=True, exist_ok=True)
+    manifest = {"signed": True, "signer_fingerprint": fp}
+    (run / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+
+
+def test_runs_signed_by_each_key_of_the_signer_are_ok(ps: PasskeySetup) -> None:
+    _signed(ps.base.root, "2026-01-02-acme-a", FP)
+    _signed(ps.base.root, "2026-01-03-acme-b", ps.fp)
+    _signed(ps.base.root, "2026-01-04-acme-c", ps.fp)
+    check = ps.doctor()["signer history"]
+    assert check.status == OK
+    assert check.detail.startswith("3 signed run(s): ")
+    assert f"1 with {FP}" in check.detail and f"2 with {ps.fp}" in check.detail
+
+
+def test_a_run_signed_by_a_key_in_no_line_warns(ps: PasskeySetup) -> None:
+    _signed(ps.base.root, "2026-01-02-acme-a", ps.fp)
+    _signed(ps.base.root, "2026-01-03-acme-b", OTHER_FP)
+    check = ps.doctor()["signer history"]
+    assert check.status == WARN and "2026-01-03-acme-b" in check.detail
+    assert "2026-01-02-acme-a" not in check.detail
