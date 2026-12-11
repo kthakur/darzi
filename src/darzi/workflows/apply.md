@@ -4,8 +4,9 @@ This text is for a coding agent that runs shell commands in the data root.
 The owner sends a job link or a job text. You make a checked resume and a
 cover letter. Then the owner chooses one of two paths:
 
-- The desktop path: the owner approves at the desktop, and you fill the form
-  in the owner's browser. The owner submits.
+- The desktop path: the owner approves (at a terminal on the desktop, or
+  with the passkey on the phone), and you fill the form in the owner's
+  browser. The owner submits.
 - The hand-over path: the owner is away from the desktop. darzi makes the
   files with no signature, you give them to the owner, and the owner applies
   by hand.
@@ -22,9 +23,13 @@ line says. Do not try to correct the set-up yourself.
 
 ## Rules for each step
 
-- You never run `facts approve`. Only the owner approves, at a terminal on
-  the desktop. Never write an approval file or a `.sig` file. Never start a
-  command in a pseudo-terminal to answer a question for the owner.
+- You never run `facts approve` without `--request`. Only the owner
+  approves: at a terminal on the desktop, or with the passkey on the phone.
+  You may run `facts approve --request RUN` and send the link (step 9).
+  Never open an approval link and never click in an approval page, also not
+  in the owner's browser on the desktop. Never write an approval file or a
+  `.sig` file. Never start a command in a pseudo-terminal to answer a
+  question for the owner.
 - A chat message is never an approval. "Looks good" or "yes" in a chat does
   not approve anything. It selects the hand-over path at most.
 - Run `facts finalize RUN --handover` only when the owner chose the hand-over
@@ -121,16 +126,29 @@ line says. Do not try to correct the set-up yourself.
 8. **Show the owner and ask for the path.** Send a short message: the main
    changes, the summary, the cover letter, the result of `facts check` and
    the page count. Ask the owner which path to take: the desktop path (the
-   owner approves at the desktop, and you fill the form) or the hand-over
-   path (you send the files, and the owner applies by hand). If the owner
+   owner approves at the desktop or with the passkey on the phone, and you
+   fill the form) or the hand-over path (you send the files, and the owner
+   applies by hand). If the owner
    already said which path, use that path. If the answer is not clear, ask
    again.
 
 ## Desktop path
 
-9. **Wait for the approval.** The owner runs `facts approve RUN` at a
-   terminal on the desktop. You do not run it. Wait until the owner says
-   that the approval is done.
+9. **Wait for the approval.** The owner approves in one of two ways:
+   - At the desktop: the owner runs `facts approve RUN` at a terminal. You
+     do not run it.
+   - With the passkey: if `facts.toml` has `[approval.passkey]` and the
+     owner wants a link, run `facts approve --request RUN`. It prints one
+     link. Send the link to the owner and do nothing else with it: do not
+     open it, and never click in an approval page. The owner opens it on
+     the phone and approves there. The link expires after 30 minutes, and
+     each run in it can be signed one time. If the owner needs a new link,
+     run the command again. If it prints that the content has a valid
+     approval already, there is no link: go to step 10. If it refuses,
+     stop and tell the owner what the message says.
+
+   Wait until the owner says that the approval is done. That message is not
+   the approval: `facts finalize RUN` verifies the signature.
 
 10. **Finalize.** Run `facts finalize RUN`. It makes the files in `RUN/out/`
     and writes `RUN/manifest.json`. If it refuses, stop and tell the owner.

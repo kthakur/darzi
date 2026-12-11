@@ -8,27 +8,25 @@ separate, private folder: the data root.
 
 ## What darzi does
 
-You send a job link to a coding agent. The agent uses `facts` for each step:
-
-1. It saves the job post in a new run folder.
-2. It writes a tailored résumé and a cover letter from your facts only.
-   `facts check` must pass: no new facts, no banned words.
-3. It renders a draft PDF and shows you the result.
-4. You approve at your desktop with a signature. Then darzi makes the final
-   PDF and Word files, and the agent fills the employer's form in your
-   browser. It stops before Submit. You submit.
-
-When you are away from your desktop, you can choose the hand-over path:
-darzi makes the same files after the same checks, with no signature, and you
-apply by hand (see "The hand-over files" below).
+You send a job link to a coding agent. The agent uses `facts` for each step.
+It saves the job post in a new run folder. It writes a tailored résumé and a
+cover letter from your facts only: `facts check` must pass (no new facts, no
+banned words). It renders a draft PDF and shows you the result. You approve
+with a signature, at your desktop or with a passkey on your phone. Then darzi
+makes the final PDF and Word files, and the agent fills the employer's form in
+your browser. It stops before Submit. You submit. Away from your desktop, you
+can choose the hand-over path: darzi makes the same files after the same
+checks, with no signature, and you apply by hand ("The hand-over files").
 
 ## What you need
 
 - A Mac or a Linux computer.
 - Python 3.12 or later, and `uv` to install darzi.
-- OpenSSH. It is part of macOS and of most Linux systems. Darzi uses
-  `/usr/bin/ssh-keygen` for the approval signature.
-- LibreOffice. Darzi uses it to count the pages of the Word file.
+- OpenSSH, 9.5 or later if you can (the passkey needs 8.2 or later). It is
+  part of macOS and of most Linux systems. Darzi uses `/usr/bin/ssh-keygen`
+  for the approval signature.
+- LibreOffice. Darzi uses it to count the pages of the Word file. If darzi
+  cannot find it, `facts doctor` prints the install command.
 - A copy (a git clone) of Resume Matcher at the commit that `facts.toml`
   pins. Darzi uses it to make the PDF.
 - A coding agent that can run shell commands in your data root.
@@ -37,9 +35,8 @@ apply by hand (see "The hand-over files" below).
 
 ### 1. The data root
 
-The data root is one folder. Each `facts` command finds it: it is the nearest
-folder at or above the current folder that has `master.yaml`. You can also
-give `--repo PATH`.
+The data root is one folder. Each `facts` command finds it: the nearest folder
+at or above the current folder that has `master.yaml`, or `--repo PATH`.
 
 | Path | What it holds | Who writes it |
 |---|---|---|
@@ -112,29 +109,38 @@ printf 'owner namespaces="darzi-approval" %s\n' \
   "$(cut -d' ' -f1,2 ~/.ssh/darzi_approval.pub)" > allowed_signers
 ```
 
-The line looks like this:
-
-```text
-owner namespaces="darzi-approval" ssh-ed25519 AAAAC3Nza...
-```
+The line looks like `owner namespaces="darzi-approval" ssh-ed25519 AAAAC3Nza...`.
 
 Keep the private key outside the data root and outside each repo. Do not add
 it to `ssh-agent` or to the macOS keychain.
 
-### 4. Resume Matcher
+### 4. The passkey (optional)
+
+With a passkey, you approve on your phone with Face ID or the device passcode.
+The key of step 3 stays, and your old approvals stay valid.
+
+1. Put the desktop and the phone in one Tailscale tailnet, with HTTPS on. On
+   the desktop, run `tailscale serve --bg --https=443 http://127.0.0.1:8765`
+   (not `localhost`: it can resolve to `::1`, and `facts doctor` gives `FAIL`).
+2. In `facts.toml`, add `[approval.passkey]` with `port = 8765` and
+   `rp_id = "mac.example.ts.net"` (the HTTPS name of your desktop).
+3. At a terminal, run `facts passkey enroll`. On the phone, open the address
+   that it prints, type its 6-digit code and make the passkey.
+4. Add the printed line to `allowed_signers`, next to the old key. Add the
+   printed `credential_id = "..."` to `[approval.passkey]`.
+5. Run `facts passkey enroll --test` and sign on the phone. Run `facts doctor`.
+
+Approve on the phone only. On the desktop, cancel each passkey prompt for
+this host: the agent can control the desktop browser.
+
+### 5. Resume Matcher
 
 Clone Resume Matcher next to the data root and check out the pinned commit.
-Start its backend and its frontend on this computer.
-
-Give darzi its own Resume Matcher data folder: `data_dir`, for example
-`.rm-data` in the data root. Darzi keeps one scratch record there and overwrites
-it for each render. Do not use the data folder that holds your own Resume
-Matcher résumés: darzi refuses a data folder with a record that it did not make.
-
-### 5. LibreOffice
-
-Install LibreOffice. If darzi cannot find it, `facts doctor` prints the
-install command.
+Start its backend and its frontend on this computer. Give darzi its own
+Resume Matcher data folder: `data_dir`, for example `.rm-data` in the data
+root. Darzi keeps one scratch record there and overwrites it for each render.
+Do not use the data folder that holds your own Resume Matcher résumés: darzi
+refuses a data folder with a record that it did not make.
 
 ### 6. Check the set-up
 
@@ -145,14 +151,13 @@ facts doctor
 Each line starts with `ok`, `WARN` or `FAIL`. A `WARN` line does not stop
 you. Correct each `FAIL` line before you apply. `facts doctor` checks:
 
-- the data root and `facts.toml`;
-- the `[approval]` settings and the `allowed_signers` file;
-- `ssh-keygen`, the key file (owner, file mode, place) and its fingerprint;
-- that the key has a passphrase, and that `ssh-agent` does not hold it;
+- the data root, `facts.toml`, the `[approval]` settings, `allowed_signers`;
+- `ssh-keygen`, the OpenSSH version, the key file (owner, file mode, place)
+  and its fingerprint, its passphrase, and that `ssh-agent` does not hold it;
 - the key of each signed run;
-- the Resume Matcher settings, its commit, its data folder, and its backend
-  and frontend on this computer;
-- the newest Resume Matcher release (one request to GitHub; `--offline`
+- with `[approval.passkey]`: the passkey key, the port and Tailscale Serve;
+- the Resume Matcher settings, commit, data folder, backend and frontend on
+  this computer, and its newest release (one request to GitHub; `--offline`
   skips it);
 - LibreOffice and the `[form]` settings.
 
@@ -170,7 +175,9 @@ never asks for a passphrase.
 
 The desktop path:
 
-4. You run `facts approve RUN` in a terminal on your desktop.
+4. You run `facts approve RUN` in a terminal on your desktop. Or the agent
+   runs `facts approve --request RUN` and sends you a link. You open it on
+   your phone and approve there. The agent never opens the link.
 5. The agent runs `facts finalize RUN` and `facts fill-plan RUN`, fills the
    form, and stops before Submit. You submit. Then the agent runs
    `facts submitted RUN`.
@@ -202,7 +209,7 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
 | `facts new-run` | Makes a run folder and saves the job post first |
 | `facts fit` | Checks `requirements.json` and writes the fit rating to `fit.json` |
 | `facts render` | Renders a draft PDF outside the run folder and prints the page count |
-| `facts approve` | Shows the full text and signs your approval. You only. |
+| `facts approve` | Shows the full text and signs your approval at a terminal. You only. With `--request`, the agent gets one link for your passkey on the phone. |
 | `facts passkey` | `facts passkey enroll` makes your approval passkey and prints its `allowed_signers` line; `--test` signs a test record. You only. |
 | `facts finalize` | Makes the final PDF and Word files and `manifest.json` |
 | `facts finalize --handover` | Makes the same files with no signature, for you to use by hand |
@@ -222,11 +229,13 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
   at the signer fingerprint in each `manifest.json`, at `facts doctor`
   (allowed_signers, key fingerprint, signer history) and at the git history
   of the data root.
+- **The passkey.** A passkey signature counts only with user verification;
+  no setting skips this rule. The page comes from your desktop, so an agent
+  that breaks the rules could change what it shows.
 - **The key rules.** The key must have a passphrase. Use it for darzi only.
   Do not load it in `ssh-agent` or in the macOS keychain.
-- **What `doctor` tests.** It tests the passphrase and `ssh-agent`.
-- **What `doctor` cannot test.** It cannot see the macOS keychain or another
-  use of the key.
+- **What `doctor` tests.** It tests the passphrase and `ssh-agent`. It cannot
+  see the macOS keychain or another use of the key.
 - **A selection approval** covers the whole selection file except its old
   `approval` block: the job type (`type`), the `tier`, the headline, the
   facts for the summary (`summary_basis`), the section order, the fact ids
@@ -282,14 +291,11 @@ item must be there, in the approved order.
 
 - **It catches:** a missing bullet, a missing section item, two sections that
   changed places, and a changed word.
-- **Limit:** it does not find extra text that nobody approved.
+- **Limit:** it does not find extra text that nobody approved. It does not
+  check a section heading, the personal title, the project links or custom
+  sections.
 - **Limit:** it can miss a missing item whose text is a separate word in a
-  longer name next to it.
-- **Limit:** it can miss an item that is equal to a fixed label of the PDF
-  template.
-- **Limit:** it does not check that a section heading is there.
-- **Limit:** it does not check the personal title, the project links or
-  custom sections.
+  longer name next to it, or that is equal to a fixed label of the template.
 - **Limit:** in rare cases it refuses a correct file.
 - **Advice:** read the PDF one time before you submit.
 
@@ -298,11 +304,9 @@ item must be there, in the approved order.
 - **It verifies again:** the signature, the manifest, the file hashes, the
   Word files built again, the round-trip check, `answers.yaml`, and an
   `apply_url` whose host is not blocked.
-- **Unproven:** extra text in the PDF.
-- **Unproven:** the values that the signature does not cover (company, role,
-  apply link, answers).
-- **Unproven:** a redirect of the apply link to another site.
-- **Unproven:** a change to a file between the print and the upload.
+- **Unproven:** extra text in the PDF; the values that the signature does
+  not cover (company, role, apply link, answers); a redirect of the apply
+  link to another site; a change to a file between the print and the upload.
 
 ### `facts new-run --url`
 
@@ -335,22 +339,18 @@ red. It checks that each quote is in the post and that each fact exists.
 ## Privacy
 
 - Your facts, run folders and answers stay in your data root on your computer.
-- Darzi sends data outside this computer in two cases only: the one fetch of
-  `facts new-run --url`, and the release lookup of `facts doctor`.
+- Darzi sends data outside this computer in three cases only: the one fetch
+  of `facts new-run --url`, the release lookup of `facts doctor`, and, with
+  the passkey, its pages, which reach your phone through your own tailnet.
 - `facts doctor` also checks Resume Matcher on this computer only.
 - Test data in this repo is synthetic: "Test Person", addresses at
   `example.com`, and the phone number 555-0100.
 
 ## For developers
 
-Read `AGENTS.md` and `docs/SPEC.md` first. Before each pull request:
-
-```sh
-uv run ruff check
-uv run ruff format --check
-uv run pyright
-uv run pytest
-```
+Read `AGENTS.md` and `docs/SPEC.md` first. Before each pull request, run
+`uv run ruff check`, `uv run ruff format --check`, `uv run pyright` and
+`uv run pytest`.
 
 Two privacy gates protect this repo: a test in CI, and a pre-push scan that
 compares each change with the terms of the private data root.

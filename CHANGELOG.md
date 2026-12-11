@@ -1,5 +1,41 @@
 # Changes
 
+## Unreleased
+
+Passkey approval (W-17). The owner can approve a run or a selection on the
+phone with a passkey, in place of the passphrase at a terminal. The passphrase
+path stays, with no change. No check rule, hash or record format changes: the
+passkey writes the same `approval.json` and `approval.json.sig`.
+
+- New settings table `[approval.passkey]` in `facts.toml`: `rp_id`, `port`
+  and `credential_id`. Without it, the passkey path is off.
+- New command `facts passkey enroll [--test]`, at a terminal only. It serves
+  the enroll page on 127.0.0.1, asks for a one-time code of 6 digits (at most
+  5 wrong tries), and prints the `allowed_signers` line, the fingerprint and
+  the credential id. It writes no file. With `--test`, the owner signs a
+  synthetic test record on the phone, and darzi verifies it.
+- New option `facts approve --request PATH [PATH ...]`. It needs no terminal,
+  so the agent can run it. It starts the approval server (127.0.0.1 only,
+  behind Tailscale Serve) and prints one link. A request expires after 30
+  minutes, also across a sleep of the computer, and each target signs one
+  time. The server stops after 30 minutes with no open request.
+- `verify_approval()` has one new rule: a security-key or passkey signature
+  must have the user verification flag (UV). No setting skips it. Key file
+  signatures do not change.
+- `facts doctor`: new checks "passkey settings", "passkey port" and
+  "Tailscale Serve" (with `[approval.passkey]` only), and "OpenSSH version".
+  `allowed_signers` lists each key of the signer; "signer history" accepts a
+  run signed by any key of the signer.
+- **OpenSSH minimum.** The passkey path needs OpenSSH 8.2 or later: with
+  `[approval.passkey]`, `doctor` gives FAIL below 8.2. OpenSSH 9.5 or later is
+  recommended: below 9.5, `doctor` gives WARN, because these versions refuse a
+  signature file with CRLF line ends (such an approval fails closed).
+- The apply workflow: the agent may run `facts approve --request RUN` and send
+  the link. It never opens an approval link and never clicks in an approval
+  page. The owner approves on the phone only.
+- The passkey path is not available on Windows.
+- New development dependency: `cryptography` (tests only, a software passkey).
+
 ## 0.2.2 (3 December 2026)
 
 One new command. No check rule, hash or file format changes.
