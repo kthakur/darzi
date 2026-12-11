@@ -288,6 +288,170 @@ Rules:
 - `finalize` writes the signer's key fingerprint into `manifest.json`.
   `doctor` prints it.
 
+### The passkey path (W-17)
+
+The owner can also approve with a passkey on the phone, with Face ID, Touch
+ID or the device passcode. The passphrase path above (`facts approve` at a
+terminal) stays, with no change. Both paths write the same record and the same
+`.sig` file, and `verify_approval()` decides for both. The design is
+`docs/superpowers/specs/2026-12-05-passkey-approval-design.md`.
+
+Settings. The table `[approval.passkey]` in `facts.toml` turns the path on:
+
+```toml
+[approval.passkey]
+rp_id = "mac.example.ts.net"   # the HTTPS host name of the pages; the passkey is bound to it
+port = 8765                    # 1024 to 65535; darzi listens on 127.0.0.1 only
+credential_id = "..."          # base64url, as facts passkey enroll printed it
+```
+
+Without the table, the passkey path is off. The table accepts only these
+three keys. `rp_id` is a lower-case host name with no scheme, port or path. No
+environment variable and no flag replaces these settings.
+
+Network:
+
+- darzi listens on `127.0.0.1:<port>` only. The address is a constant, not a
+  setting.
+- The owner runs Tailscale Serve on the desktop. It gives the HTTPS name
+  `rp_id` on port 443 and forwards it to `http://127.0.0.1:<port>`. Only the
+  devices of the owner's tailnet can open it. darzi does not start or change
+  Tailscale; `doctor` only reads its status.
+- Each request must come from `127.0.0.1` with the `Host` header exactly
+  `rp_id`. Each POST must also have the `Origin` header exactly
+  `https://<rp_id>`, the type `application/json`, at most 64 KiB, and a JSON
+  object with no duplicate key. A refusal is a fixed short text. Each page
+  has a strict Content-Security-Policy with a new nonce. The server writes no
+  log.
+
+Enrollment (one time, the owner):
+
+- `facts passkey enroll` refuses when stdin is not a terminal
+  (`require_terminal()`, as `facts approve`). It also refuses while an
+  approval server runs for the data root, because both use the port.
+- It serves `https://<rp_id>/enroll` and prints that address and a one-time
+  code of 6 digits. The page does not show the code: the owner types it on the
+  phone, and the POST must carry it. A wrong code gets a refusal; after 5
+  wrong codes the session ends and nothing is made. The command waits at most
+  10 minutes.
+- The page makes a passkey with ES256 only, `userVerification: "required"`
+  and `residentKey: "required"`. darzi checks the response: the type
+  `webauthn.create`, the challenge, the origin `https://<rp_id>`, no
+  cross-origin frame, the rpIdHash of `rp_id`, the flags UP, UV and AT, the
+  credential id, the algorithm ES256 and a P-256 public key.
+- darzi prints one line for `allowed_signers`,
+  `owner namespaces="darzi-approval" sk-ecdsa-sha2-nistp256@openssh.com <base64>`,
+  whose application string is `rp_id`, with the fingerprint and the credential
+  id. It writes no file. The owner adds the line next to the old key, in a
+  reviewed change of the data root, and adds `credential_id` to
+  `[approval.passkey]`. The old key stays, so the old approvals stay valid.
+- `facts passkey enroll --test` (also at a terminal only) serves
+  `https://<rp_id>/test`. The owner signs a synthetic record of the kind
+  `passkey-test` on the phone. darzi verifies it with the real
+  `allowed_signers`, the same `ssh-keygen` call and the same UV rule as
+  `verify_approval()`. The test record approves nothing, and no file is
+  written.
+
+Request and approval:
+
+- `facts approve --request PATH [PATH ...]` needs no terminal, so the agent can
+  run it (section 6). It refuses without `[approval.passkey]`, without a
+  `credential_id`, or without exactly one passkey key of the signer for
+  `rp_id` in `allowed_signers`. It sends only the target paths to the approval
+  server, through a Unix socket in a new private folder (mode 0700) of the
+  system temporary folder, not through the TCP port. It starts the server
+  when none runs.
+- One server runs for each data root. It holds an exclusive `flock` on a lock
+  file in the system temporary folder. A lock file that is not a regular file
+  of the current user (a symbolic link, a named pipe), or that has more than
+  one hard link, is refused.
+- The server runs the checks of `facts approve` for each target and computes
+  the content hash, the review text and the record bytes from the files. It
+  never takes them from the command line or from the agent. If one target
+  fails a check, it makes no request. A target that has a valid approval
+  already is reported and left out; when each target has one, no link is
+  made.
+- A request has a random id of 128 bits and expires after 30 minutes. The
+  expiry holds on the monotonic clock and on the wall clock: the first one to
+  reach it ends the request, so a sleep of the computer cannot extend it.
+  The command prints one link, `https://<rp_id>/approve/<id>`.
+- The page shows each target: company and role from `run.yaml` (marked "not
+  signed"), the review text, the first 12 characters of the content hash and
+  one button. One tap gives one passkey prompt for one target, with
+  `userVerification: "required"` and only the `credential_id` in
+  `allowCredentials`. Each POST needs a page token of this request.
+- Single use: the server marks a target as used before its checks, so a
+  failed attempt also uses it. The owner then asks for a new link.
+- Before it writes a file, the server checks: `rawId` is `credential_id`; the
+  content hash, computed again from the files, equals the hash of the request
+  (else "the run changed after the request; ask for a new link"); and the
+  assertion: the type `webauthn.get`, the challenge is the SSHSIG "signed
+  data" blob of the record (`"SSHSIG"`, the namespace, an empty reserved
+  string, `"sha512"`, the SHA-512 of the record bytes), the origin is exactly
+  `https://<rp_id>`, no cross-origin frame, `clientDataJSON` starts in the
+  order that OpenSSH needs, the rpIdHash is the SHA-256 of `rp_id`, and the
+  flags have UP and UV and not AT.
+- Then darzi packs the assertion as an SSHSIG of the type
+  `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` and writes the pair with the
+  steps of `record_and_sign()`: remove the old pair, write, run
+  `verify_approval()`, and remove the pair if it fails.
+- The server stops when no request was open for 30 minutes (on either clock),
+  or when its lock file or its control socket is gone or replaced.
+
+The UV rule. After `ssh-keygen` accepts a signature, `verify_approval()` reads
+the signature type from the same bytes. For a security-key type (`sk-*` or
+`webauthn-sk-*`), the flags byte must have UV (0x04); if not, the target is
+not approved. No setting, environment variable or flag skips this rule.
+`allowed_signers` cannot require user verification itself, so darzi checks
+it. A signature from a key file has no flags byte and does not change.
+
+OpenSSH. `ssh-keygen` verifies a `webauthn-sk` signature from OpenSSH 8.2.
+With `[approval.passkey]`, `doctor` gives FAIL below 8.2. Below 9.5 it gives
+WARN for each setup: these versions refuse an SSHSIG file with CRLF line ends,
+and such an approval fails closed.
+
+`doctor`, when `[approval.passkey]` is present:
+
+- passkey settings: a `credential_id`, and exactly one passkey key of the
+  signer for `rp_id` in `allowed_signers` (else FAIL);
+- passkey port: free, or used by the darzi approval server (OK); used by
+  another program (WARN);
+- Tailscale Serve (it runs `tailscale serve status --json`, a read only): OK
+  when `https://<rp_id>` on port 443 forwards `/` to `127.0.0.1:<port>` or to
+  the bare port; FAIL for each other place, also `localhost`, which can resolve
+  to `::1`; WARN when there is no forward or doctor cannot tell.
+- `allowed_signers` lists each key of the signer with its fingerprint and marks
+  the passkey. "signer history" accepts a run signed by any key of the signer.
+
+The device rule (decided by the owner: approve on the phone only). The passkey
+syncs through the platform keychain, so it is also on the desktop, and the
+agent can control the desktop browser. There, it could start a passkey prompt
+for any challenge, and the prompt shows only the site name. So the owner
+approves on the phone only and cancels each passkey prompt for `rp_id` on the
+desktop. The approve page and the test page state this rule. darzi cannot
+enforce it: a signature from the desktop and one from the phone look the same.
+
+The agent rule. The agent may run `facts approve --request` and send the
+link. It never opens an approval link and never clicks in an approval page
+(the apply workflow).
+
+What the passkey path does not protect against:
+
+- The page comes from the agent's machine. The agent runs as the same user as
+  darzi. An agent that breaks the rules could change the page or darzi
+  itself; this is also true for the terminal path. The content hash binds the
+  signature to the files, but the owner sees what the page shows.
+- The desktop browser: the device rule above is a rule for the owner, not a
+  check in code.
+- The trust limit stays: a process that can write `allowed_signers` and
+  `facts.toml` can add its own key. `doctor` lists each key of the signer.
+- Company and role on the page are not signed.
+- One prompt for each target: five runs need five taps.
+
+Windows: the passkey path is not available on Windows yet. The approval
+server needs `fcntl` and a Unix socket. On Windows, the passphrase path is the
+only path that signs.
+
 The hand-over path has no signature, and that is on purpose:
 
 - `facts finalize RUN --handover` makes the same files after the same checks.
@@ -543,7 +707,10 @@ adds step 2. W-13 adds the hand-over path.
 
 Desktop path:
 
-9. The owner runs `facts approve RUN` in a terminal on the desktop.
+9. The owner runs `facts approve RUN` in a terminal on the desktop. Or, with
+   `[approval.passkey]` (W-17), the agent runs `facts approve --request RUN`
+   and sends the link; the owner approves on the phone. The agent never opens
+   an approval link and never clicks in an approval page.
 10. `facts finalize RUN`.
 11. `facts fill-plan RUN`. The agent fills the form and stops before Submit.
 12. The owner submits. Then `facts submitted RUN`.
@@ -575,8 +742,8 @@ by hand.
   makes the PDF from the Word file. Each is one more adapter behind
   `render/port.py`.
 - A user interface or a chat bot of its own (section 13).
-- A signature from the phone. A later option: a passkey on a small page that
-  the desktop serves.
+- A phone app with its own display, and one signature for a batch of runs.
+  The passkey page of section 7 (W-17) gives the signature from the phone.
 - `facts next` and `facts suggest`.
 
 ## 13. The front door
@@ -604,8 +771,8 @@ Rules that follow from this:
 - Messages to the owner are short. A phone shows them. Give the rating, the
   reasons and the next question, not the full report.
 - The agent never treats a chat message as an approval. "Looks good" in a chat
-  selects the hand-over path at most. Only `facts approve` at a terminal makes
-  a signed approval.
+  selects the hand-over path at most. Only `facts approve` at a terminal, or
+  the owner's passkey on the phone (section 7), makes a signed approval.
 - If the product cannot send a file to the phone, `[handover] copy_to` is the
   fallback: a folder that the owner's computer syncs to the phone.
 
