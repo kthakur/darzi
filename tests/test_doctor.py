@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import builtins
+import http.server
 import io
 import json
 import os
@@ -1176,23 +1177,93 @@ def test_a_listener_on_another_loopback_address_warns(
     assert check.status == WARN and "another program" in check.detail
 
 
-@pytest.mark.usefixtures("loopback_connect")
-def test_a_port_in_time_wait_is_free() -> None:
-    port = _free_port_on_both()
+def _time_wait_at(port: int, *, reuse: bool) -> None:
+    """Leave 127.0.0.1:`port` in TIME_WAIT, from a listener with `reuse` or not.
+
+    `reuse` sets SO_REUSEADDR. The accepted socket gets the option of the
+    listener, and it closes first, so it keeps `port` in TIME_WAIT.
+    """
     with socket.socket() as server:
+        if reuse:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", port))
         server.listen(1)
         client = socket.socket()
         client.connect(("127.0.0.1", port))
         accepted, _ = server.accept()
-        # The side that closes first keeps its port (here `port`) in TIME_WAIT.
         accepted.close()
         assert client.recv(1) == b""
         client.close()
     # A plain bind (no SO_REUSEADDR) now fails: the port is in TIME_WAIT.
     with socket.socket() as plain, pytest.raises(OSError):
         plain.bind(("127.0.0.1", port))
+
+
+def _server_can_bind(port: int) -> bool:
+    """Return True when the base class of the approval server binds `port` now."""
+    try:
+        server = http.server.HTTPServer(
+            ("127.0.0.1", port), http.server.BaseHTTPRequestHandler
+        )
+    except OSError:
+        return False
+    server.server_close()
+    return True
+
+
+class _SilentSocket:
+    """A socket whose bind passes and whose connect gets no answer in time."""
+
+    def __init__(self, *_args: Any) -> None:
+        self.timeout: float | None = None
+
+    def __enter__(self) -> _SilentSocket:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def setsockopt(self, *_args: Any) -> None:
+        return None
+
+    def bind(self, _address: Any) -> None:
+        return None
+
+    def settimeout(self, value: float) -> None:
+        self.timeout = value
+
+    def connect(self, _address: Any) -> None:
+        assert self.timeout == doctor.PORT_PROBE_TIMEOUT
+        raise TimeoutError
+
+
+def test_a_probe_with_no_answer_in_time_counts_as_a_listener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A busy program with a full queue does not answer: the port is in use.
+    monkeypatch.setattr(doctor.socket, "socket", _SilentSocket)
+    assert doctor._listener_at(socket.AF_INET, "127.0.0.1", 8765)  # pyright: ignore[reportPrivateUsage]
+    assert not doctor.port_is_free(8765)
+
+
+@pytest.mark.usefixtures("loopback_connect")
+def test_a_port_in_time_wait_is_free() -> None:
+    # The approval server (http.server.HTTPServer) sets SO_REUSEADDR, so its
+    # own TIME_WAIT connections have the option, on macOS and on Linux.
+    assert http.server.HTTPServer.allow_reuse_address
+    port = _free_port_on_both()
+    _time_wait_at(port, reuse=True)
     assert doctor.port_is_free(port)
+    assert _server_can_bind(port)
+
+
+@pytest.mark.usefixtures("loopback_connect")
+def test_time_wait_without_reuse_gives_the_result_of_the_server_bind() -> None:
+    # On macOS the server can bind; on Linux it cannot (Linux needs
+    # SO_REUSEADDR on both sockets). port_is_free must agree on each system.
+    port = _free_port_on_both()
+    _time_wait_at(port, reuse=False)
+    assert doctor.port_is_free(port) == _server_can_bind(port)
 
 
 # Tailscale Serve ---------------------------------------------------------------------
@@ -1270,6 +1341,11 @@ def test_no_root_handler_fails(ps: PasskeySetup) -> None:
         {"Proxy": ""},
         {"Redirect": "https://example.com"},
         {},
+        {"Text": None},
+        {"Text": {}},
+        {"Path": None},
+        {"Path": {}},
+        {"Text": "hello", "Path": 1},
     ],
 )
 def test_a_root_handler_of_an_unknown_shape_warns(ps: PasskeySetup, root: Any) -> None:
@@ -1301,6 +1377,53 @@ def test_a_proxy_port_that_is_not_ascii_digits_warns(
     check = ps.doctor()["Tailscale Serve"]
     assert check.status == WARN, check
     assert "doctor cannot tell" in check.detail
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "  8765",
+        "8765 ",
+        "//127.0.0.1:8765",
+        "http:127.0.0.1:8765",
+        "\ud800",
+        "h\x00ttp://127.0.0.1:8765",
+        "http://127.0.0.1:8765:8765",
+        "http://user@127.0.0.1:8765",
+        " http://127.0.0.1:8765",
+        "http://127.0.0.1:8765\n",
+        "http://127.0.0.1:8765 /",
+        "http://127.0.0.1\uff0e:8765",
+    ],
+)
+def test_proxy_verdict_warns_on_a_malformed_address(proxy: str) -> None:
+    status, detail = doctor.proxy_verdict(proxy, 8765)
+    assert status == WARN, detail
+    assert "doctor cannot tell" in detail
+
+
+@pytest.mark.parametrize(
+    ("proxy", "status"),
+    [
+        ("8765", OK),
+        ("http://127.0.0.1:8765", OK),
+        ("http://127.0.0.1:8765/", OK),
+        ("127.0.0.1:8765", OK),
+        ("127.0.0.1:8765/", OK),
+        ("HTTP://127.0.0.1:8765", OK),
+        ("http://127.0.0.1:8766", FAIL),
+        ("http://127.0.0.2:8765", FAIL),
+        ("https://127.0.0.1:8765", FAIL),
+        ("http://127.0.0.1:8765/x", FAIL),
+        ("http://127.0.0.1:8765/?a=1", FAIL),
+        ("http://127.0.0.1:8765/#f", FAIL),
+        ("http://127.0.0.1", FAIL),
+        ("http://[::1]:8765", FAIL),
+        ("http://LOCALHOST:8765", FAIL),
+    ],
+)
+def test_proxy_verdict_on_a_well_formed_address(proxy: str, status: str) -> None:
+    assert doctor.proxy_verdict(proxy, 8765)[0] == status
 
 
 def test_proxy_verdict_never_raises_on_odd_digits() -> None:
@@ -1387,6 +1510,8 @@ def test_openssh_version() -> None:
     assert doctor.openssh_version("OpenSSH_for_Windows_9.5p1, LibreSSL") == (9, 5)
     assert doctor.openssh_version("OpenSSH_for_Windows_8.1p1") == (8, 1)
     assert doctor.openssh_version(None) is None
+    assert doctor.openssh_version("OpenSSH_\uff11.\uff12") is None
+    assert doctor.openssh_version("OpenSSH_\u0669.\u0665p1") is None
 
 
 # The signer history ------------------------------------------------------------------

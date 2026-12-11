@@ -108,7 +108,8 @@ KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-", "sk-")
 
 # The version line of `ssh -V`, for example "OpenSSH_9.9p1, LibreSSL 3.3.6" or,
 # on Windows, "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2".
-OPENSSH_VERSION = re.compile(r"OpenSSH_(?:for_Windows_)?(\d+)\.(\d+)")
+# ASCII digits only: \d also takes digits such as "１" (full width).
+OPENSSH_VERSION = re.compile(r"OpenSSH_(?:for_Windows_)?([0-9]+)\.([0-9]+)")
 # OpenSSH reads webauthn signatures from 8.2, and SSHSIG files with CRLF line
 # ends from 9.5 (release notes of OpenSSH 8.2 and 9.5).
 OPENSSH_WEBAUTHN = (8, 2)
@@ -126,6 +127,17 @@ HTTPS_PORT = "443"
 # A port in a Tailscale Serve proxy address: ASCII digits only. (str.isdigit()
 # also accepts digits such as "³" that int() refuses.)
 ASCII_PORT = re.compile(r"[0-9]+")
+# A well-formed Tailscale Serve proxy address, in plain ASCII with no spaces:
+# an optional "scheme://", a host name, IPv4 address or [IPv6] address, an
+# optional ":port", and an optional path (with a query or fragment). There is
+# no user part. Each other text is malformed, and doctor cannot tell where it
+# goes (WARN).
+PROXY_FORM = re.compile(
+    r"(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?"
+    r"(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])"
+    r"(?::(?P<port>[0-9]+))?"
+    r"(?P<path>/[\x21-\x7e]*)?"
+)
 # The time limit of one connection in the port check, in seconds.
 PORT_PROBE_TIMEOUT = 0.5
 
@@ -751,19 +763,23 @@ def port_is_free(port: int) -> bool:
 
     1. Bind 127.0.0.1:`port` with the option of the approval server
        (`SO_REUSEADDR`), and close the socket at once. This step finds each
-       socket that the server cannot bind next to. With `SO_REUSEADDR`, a
-       closed connection in TIME_WAIT does not stop the bind, on macOS and on
-       Linux, so TIME_WAIT never gives "in use". But on macOS this bind passes
-       when another program listens on 0.0.0.0, and on each system it passes
-       when the program listens on ::1 or ::.
+       socket that the server cannot bind next to, so its result is the
+       result of the bind of the server. A closed connection in TIME_WAIT of
+       the approval server itself (or of another program that sets
+       `SO_REUSEADDR`) does not stop this bind, on macOS and on Linux. On
+       Linux, a TIME_WAIT connection of a program that does not set
+       `SO_REUSEADDR` stops it (Linux needs the option on both sockets);
+       the server cannot bind then either, so "in use" is correct. But on
+       macOS this bind passes when another program listens on 0.0.0.0, and
+       on each system it passes when the program listens on ::1 or ::.
     2. Connect to 127.0.0.1:`port` and to [::1]:`port`, and close each at
        once with no data. A listener on 127.0.0.1 or 0.0.0.0 accepts the first;
        a listener on ::1 or :: accepts the second. A TIME_WAIT socket accepts
-       no connection, so this step also never gives "in use" for TIME_WAIT,
-       and the result is the same on macOS and Linux.
+       no connection, so this step never gives "in use" for TIME_WAIT.
 
-    Binds without `SO_REUSEADDR` are not used: a TIME_WAIT socket makes them
-    fail, which gives a false "in use". The check connects to no other host.
+    Binds without `SO_REUSEADDR` are not used: each TIME_WAIT socket makes
+    them fail, also when the server can bind, which gives a false "in use".
+    The check connects to no other host.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -795,7 +811,8 @@ def _passkey_port(state: _State, passkey: PasskeySettings) -> Check:
         name,
         WARN,
         f"port {port} is used by another program on this computer (on "
-        "127.0.0.1, 0.0.0.0, ::1 or ::), so the approval server cannot start or "
+        "127.0.0.1, 0.0.0.0, ::1 or ::), or a closed connection of that program "
+        "still holds it for a short time, so the approval server cannot start or "
         "shares the port. Stop that program, or set another port in "
         "[approval.passkey].",
     )
@@ -819,41 +836,29 @@ def _web_entries(config: dict[str, Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
-def _port_text(netloc: str) -> str | None:
-    """Return the text after the ":" of the port in `netloc`, or None."""
-    host_port = netloc.rpartition("@")[2]
-    if host_port.startswith("["):
-        host_port = host_port.partition("]")[2]
-    if ":" not in host_port:
-        return None
-    return host_port.rpartition(":")[2]
-
-
 def proxy_verdict(proxy: str, port: int) -> tuple[str, str]:
     """Return (OK, WARN or FAIL, detail) for a Tailscale Serve proxy address.
 
-    OK: a bare port, or http://127.0.0.1:<port> with no path, that is `port`.
-    WARN: doctor cannot tell, because the port is not plain ASCII digits or
-    the address does not parse. FAIL: a well-formed address to another port,
-    host, scheme or path; `localhost` is a FAIL too, because it can resolve to
-    ::1 and reach another program.
+    OK: exactly a bare ASCII port, or http://127.0.0.1:<port> (also with no
+    "http://", and with one optional "/" at the end), that is `port`.
+    WARN: doctor cannot tell, because the address is not in `PROXY_FORM`
+    (spaces, a user part, a second port, a non-ASCII character and so on).
+    FAIL: a well-formed address to another port, host, scheme or path;
+    `localhost` is a FAIL too, because it can resolve to ::1 and reach another
+    program.
     """
     want = f"{BIND}:{port}"
     if ASCII_PORT.fullmatch(proxy):
         if int(proxy) == port:
             return OK, f"forwards to {proxy}"
         return FAIL, f"forwards to port {proxy}, not to {want}"
-    if proxy.isdigit():
-        return WARN, f"doctor cannot tell the port of the proxy {proxy!r}"
-    try:
-        parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
-        host = parts.hostname
-    except ValueError:
+    found = PROXY_FORM.fullmatch(proxy)
+    if found is None:
         return WARN, f"doctor cannot tell where the proxy {proxy!r} goes"
-    text = _port_text(parts.netloc)
-    if text is not None and not ASCII_PORT.fullmatch(text):
-        return WARN, f"doctor cannot tell the port of the proxy {proxy!r}"
-    if parts.scheme != "http":
+    scheme = (found["scheme"] or "http").lower()
+    host = found["host"].lower()
+    text = found["port"]
+    if scheme != "http":
         return FAIL, f"forwards to {proxy}, not to http://{want}"
     if host == "localhost":
         return (
@@ -863,7 +868,7 @@ def proxy_verdict(proxy: str, port: int) -> tuple[str, str]:
         )
     if host != BIND or text is None or int(text) != port:
         return FAIL, f"forwards to {proxy}, not to {want}"
-    if parts.path not in ("", "/") or parts.query or parts.fragment:
+    if found["path"] not in (None, "/"):
         return FAIL, f"forwards to {proxy}, not to the path / of {want}"
     return OK, f"forwards to {proxy}"
 
@@ -875,7 +880,8 @@ def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
     ("proxy", address) for a proxy of the path "/", and ("other", text) for no
     handler of "/" or a well-formed handler that is not a proxy (Text, Path).
     Raise ValueError when doctor cannot tell: the shape is not known, the
-    handler of "/" is not an object, or its Proxy is not a string.
+    handler of "/" is not an object, or its Proxy, Text or Path is not a
+    string.
     """
     if not isinstance(status, dict):
         raise ValueError("the status is not a JSON object")
@@ -897,7 +903,10 @@ def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
             if not isinstance(proxy, str) or not proxy:
                 raise ValueError("the Proxy of the path / is not an address")
             return "proxy", proxy
-        if "Text" in root or "Path" in root:
+        kinds = [root[key] for key in ("Text", "Path") if key in root]
+        if kinds:
+            if not all(isinstance(value, str) for value in kinds):
+                raise ValueError("the Text or Path of the path / is not a string")
             return "other", "the path / is not a proxy"
         raise ValueError("the handler of the path / has no known kind")
     return "none", None
