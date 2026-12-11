@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.3.0 (11 December 2026)
 
 Passkey approval (W-17). The owner can approve a run or a selection on the
 phone with a passkey, in place of the passphrase at a terminal. The passphrase
