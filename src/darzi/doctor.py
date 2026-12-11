@@ -24,6 +24,12 @@ guard of `loopback_url()` passes and the host name resolves to loopback
 addresses only. Each client ignores the proxy settings (`trust_env=False`),
 follows no redirect, sends no body, no cookie and no token, and has a time
 limit and a size limit. Tests give a mock transport and a fake resolver.
+
+The passkey checks (design 2026-12-05, section 5.7) run only when facts.toml
+has `[approval.passkey]`. The port check binds 127.0.0.1:<port> and closes the
+socket at once; it connects to nothing. The Tailscale check runs the local
+program `tailscale serve status --json` (a read; doctor never starts or changes
+Tailscale) through `run_program()`.
 """
 
 from __future__ import annotations
@@ -49,11 +55,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from darzi import __version__
-from darzi.config import Config, load_config
+from darzi.config import Config, PasskeySettings, load_config
 from darzi.facts.repo import InputError, find_repo
 from darzi.paths import is_dir, is_file
 from darzi.render import pages, resume_matcher
 from darzi.render.resume_matcher import ResumeMatcher, ResumeMatcherConfig
+from darzi.runs.approve_lock import is_held, read_info
+from darzi.runs.localweb import BIND
+from darzi.runs.passkey import KEY_TYPE, PasskeyError, find_passkey_key, parse_key_blob
 from darzi.runs.runs import APPLICATIONS
 from darzi.runs.signing import (
     SSH_KEYGEN,
@@ -94,6 +103,25 @@ SHA256_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]+")
 PIN = re.compile(r"[0-9a-f]{7,64}")
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-", "sk-")
+
+# The version line of `ssh -V`, for example "OpenSSH_9.9p1, LibreSSL 3.3.6".
+OPENSSH_VERSION = re.compile(r"OpenSSH_(\d+)\.(\d+)")
+# OpenSSH reads webauthn signatures from 8.2, and SSHSIG files with CRLF line
+# ends from 9.5 (release notes of OpenSSH 8.2 and 9.5).
+OPENSSH_WEBAUTHN = (8, 2)
+OPENSSH_CRLF = (9, 5)
+
+# The places where Tailscale installs its command-line program, in the order of
+# the search. A fixed list of absolute paths, as for LibreOffice: no PATH lookup.
+TAILSCALE_PATHS = (
+    Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+    Path("/opt/homebrew/bin/tailscale"),
+    Path("/usr/local/bin/tailscale"),
+    Path("/usr/bin/tailscale"),
+)
+HTTPS_PORT = "443"
+# The hosts of a Tailscale Serve proxy address that reach darzi on 127.0.0.1.
+LOOPBACK_PROXY_HOSTS = ("127.0.0.1", "localhost")
 
 
 @dataclass(frozen=True)
@@ -145,6 +173,14 @@ def run_program(args: Sequence[str], timeout: float) -> tuple[int, str, str]:
     return done.returncode, done.stdout, done.stderr
 
 
+def find_tailscale() -> Path | None:
+    """Return the first Tailscale program of `TAILSCALE_PATHS`, or None."""
+    for path in TAILSCALE_PATHS:
+        if is_file(path):
+            return path
+    return None
+
+
 def system_resolver(host: str) -> list[str]:
     """Return the addresses of `host` from the system name lookup."""
     infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
@@ -153,7 +189,7 @@ def system_resolver(host: str) -> list[str]:
 
 @dataclass(frozen=True)
 class Tools:
-    """The programs, the HTTP transport, the resolver and the LibreOffice search.
+    """The programs, the HTTP transport, the resolver and the program searches.
 
     Production uses the defaults. Tests give fakes, so that no test starts a
     real program or makes a network call by accident.
@@ -163,6 +199,7 @@ class Tools:
     transport: httpx.BaseTransport | None = None
     resolver: Resolver = system_resolver
     find_soffice: Callable[[], Path | None] = pages.find_soffice
+    find_tailscale: Callable[[], Path | None] = find_tailscale
 
 
 @dataclass
@@ -172,6 +209,8 @@ class _State:
     repo: Path
     config: Config
     signer_keys: set[str] = field(default_factory=lambda: set[str]())
+    signers_text: str | None = None
+    ssh_version: str | None = None
     key: Path | None = None
     fingerprint: str | None = None
     renderer: ResumeMatcherConfig | None = None
@@ -202,11 +241,23 @@ def run_doctor(
         ("approval settings", _approval_settings),
         ("allowed_signers", _allowed_signers),
         ("ssh-keygen", _ssh_keygen),
+        ("OpenSSH version", _openssh_version),
         ("key file", _key_file),
         ("key fingerprint", _key_fingerprint),
         ("key passphrase", _key_passphrase),
         ("ssh-agent", _agent),
         ("signer history", _signer_history),
+    ]
+    passkey = config.passkey
+    passkey_steps: list[tuple[str, Callable[[_State, Tools], Check]]] = []
+    if passkey is not None:
+        # Design 5.7: no new line when [approval.passkey] is absent.
+        passkey_steps = [
+            ("passkey settings", lambda s, t: _passkey_settings(s, passkey)),
+            ("passkey port", lambda s, t: _passkey_port(s, passkey)),
+            ("Tailscale Serve", lambda s, t: _tailscale_serve(t, passkey)),
+        ]
+    other_steps: list[tuple[str, Callable[[_State, Tools], Check]]] = [
         ("renderer settings", _renderer_settings),
         ("renderer commit", _renderer_commit),
         ("release tags", lambda s, t: _release(s, t, offline)),
@@ -216,7 +267,7 @@ def run_doctor(
         ("LibreOffice", _libreoffice),
         ("form settings", _form),
     ]
-    for name, step in steps:
+    for name, step in steps + passkey_steps + other_steps:
         checks.append(_guarded(name, step, state, tools))
     return checks
 
@@ -267,6 +318,9 @@ class SignerEntry:
     principals: tuple[str, ...]
     namespaces: tuple[str, ...] | None
     fingerprint: str | None
+    key_type: str | None = None
+    # The application string of a passkey key (`sk-ecdsa-sha2-nistp256`), else None.
+    application: str | None = None
 
     def names(self, signer: str) -> bool:
         """Return True when a principal pattern of this line matches `signer`."""
@@ -327,8 +381,42 @@ def parse_allowed_signers(text: str) -> list[SignerEntry]:
                     namespaces = tuple(value.strip('"').split(","))
             rest = rest[1:]
         fingerprint = key_fingerprint(rest[1]) if len(rest) >= 2 else None
-        entries.append(SignerEntry(principals, namespaces, fingerprint))
+        key_type = rest[0] if rest else None
+        application = (
+            _application(rest[1])
+            if key_type == KEY_TYPE and fingerprint is not None
+            else None
+        )
+        entries.append(
+            SignerEntry(principals, namespaces, fingerprint, key_type, application)
+        )
     return entries
+
+
+def _application(blob: str) -> str | None:
+    """Return the application string of a base64 passkey key, or None."""
+    try:
+        _point, application = parse_key_blob(base64.b64decode(blob, validate=True))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    return application
+
+
+def _is_passkey(entry: SignerEntry, passkey: PasskeySettings | None) -> bool:
+    """Return True when `entry` is the passkey key of the `[approval.passkey]` path."""
+    return (
+        passkey is not None
+        and entry.key_type == KEY_TYPE
+        and entry.application == passkey.rp_id
+    )
+
+
+def _listed(entry: SignerEntry, passkey: PasskeySettings | None) -> str:
+    """Return the type and fingerprint of one key, for the detail line."""
+    text = f"{entry.key_type} {entry.fingerprint}"
+    if _is_passkey(entry, passkey):
+        text += " (the passkey)"
+    return text
 
 
 def _allowed_signers(state: _State, tools: Tools) -> Check:
@@ -350,6 +438,7 @@ def _allowed_signers(state: _State, tools: Tools) -> Check:
         text = data.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return Check(name, FAIL, f"cannot read {path}: {exc}")
+    state.signers_text = text
     entries = [e for e in parse_allowed_signers(text) if e.names(approval.signer)]
     usable = [e for e in entries if e.permits(approval.namespace) and e.fingerprint]
     other = len(entries) - len(usable)
@@ -361,19 +450,33 @@ def _allowed_signers(state: _State, tools: Tools) -> Check:
             FAIL,
             f"no key for {who}. Add the line of the approval key (see the README).",
         )
-    keys = ", ".join(sorted(state.signer_keys))
-    if len(usable) > 1:
+    # Design 5.7: with a passkey, the signer has two keys on purpose: one key
+    # file key and one passkey key. Two or more of one kind is a WARN.
+    passkey = state.config.passkey
+    passkeys = [e for e in usable if _is_passkey(e, passkey)]
+    key_files = [e for e in usable if not _is_passkey(e, passkey)]
+    keys = ", ".join(sorted(_listed(e, passkey) for e in usable))
+    count = "one key" if len(usable) == 1 else f"{len(usable)} keys"
+    if len(key_files) > 1:
         return Check(
-            name, WARN, f"{len(usable)} keys for {who}: {keys}. Keep only one."
+            name,
+            WARN,
+            f"{count} for {who}: {keys}. Keep only one key file key.",
+        )
+    if len(passkeys) > 1:
+        return Check(
+            name,
+            WARN,
+            f"{count} for {who}: {keys}. Keep only one passkey key.",
         )
     if other:
         return Check(
             name,
             WARN,
-            f"one key for {who}: {keys}. {other} other line(s) for the signer "
+            f"{count} for {who}: {keys}. {other} other line(s) for the signer "
             "are not valid in this namespace.",
         )
-    return Check(name, OK, f"one key for {who}: {keys}")
+    return Check(name, OK, f"{count} for {who}: {keys}")
 
 
 def _ssh_keygen(state: _State, tools: Tools) -> Check:
@@ -386,9 +489,41 @@ def _ssh_keygen(state: _State, tools: Tools) -> Check:
     except ProgramFailed:
         return Check("ssh-keygen", OK, f"{SSH_KEYGEN} (version not known)")
     version = (err.strip() or out.strip()).splitlines()
+    state.ssh_version = version[0] if version else None
     return Check(
         "ssh-keygen", OK, f"{SSH_KEYGEN}, {version[0] if version else 'version?'}"
     )
+
+
+def openssh_version(line: str | None) -> tuple[int, int] | None:
+    """Return (major, minor) of an `ssh -V` line, or None when it is not known."""
+    found = OPENSSH_VERSION.search(line or "")
+    if found is None:
+        return None
+    return int(found.group(1)), int(found.group(2))
+
+
+def _openssh_version(state: _State, tools: Tools) -> Check:
+    name = "OpenSSH version"
+    version = openssh_version(state.ssh_version)
+    if version is None:
+        return Check(name, WARN, "not known: ssh -V gave no OpenSSH version")
+    shown = f"OpenSSH {version[0]}.{version[1]}"
+    if state.config.passkey is not None and version < OPENSSH_WEBAUTHN:
+        return Check(
+            name,
+            FAIL,
+            f"{shown} cannot verify a passkey (webauthn) signature; that needs "
+            "OpenSSH 8.2 or later. Install a newer OpenSSH.",
+        )
+    if version < OPENSSH_CRLF:
+        return Check(
+            name,
+            WARN,
+            f"{shown}: CRLF signature files are refused by this version; "
+            "approvals still fail closed. OpenSSH 9.5 or later is recommended.",
+        )
+    return Check(name, OK, shown)
 
 
 def _inside(path: Path, folder: Path) -> bool:
@@ -513,7 +648,7 @@ def _signer_history(state: _State, tools: Tools) -> Check:
     if state.fingerprint is None:
         return Check(name, WARN, "not checked: the key fingerprint is not known")
     folder = state.repo / APPLICATIONS
-    signed = 0
+    signed: dict[str, int] = {}
     other: list[str] = []
     try:
         runs = sorted(folder.iterdir()) if is_dir(folder) else []
@@ -523,17 +658,200 @@ def _signer_history(state: _State, tools: Tools) -> Check:
         data = _manifest(run / MANIFEST)
         if data is None or data.get("signed") is not True:
             continue
-        signed += 1
-        if data.get("signer_fingerprint") != state.fingerprint:
+        found: Any = data.get("signer_fingerprint")
+        shown = found if isinstance(found, str) else "no fingerprint"
+        signed[shown] = signed.get(shown, 0) + 1
+        # Design 5.7: a run signed by any key of the signer is OK.
+        if found not in state.signer_keys:
             other.append(run.name)
+    total = sum(signed.values())
     if other:
         return Check(
             name,
             WARN,
-            f"{len(other)} signed run(s) name a different key: {', '.join(other)}. "
-            "Make sure that you approved them.",
+            f"{len(other)} signed run(s) name a key that allowed_signers does not "
+            f"list for the signer: {', '.join(other)}. Make sure that you "
+            "approved them.",
         )
-    return Check(name, OK, f"{signed} signed run(s), each with this key")
+    if not total:
+        return Check(name, OK, "0 signed run(s)")
+    keys = ", ".join(f"{n} with {fp}" for fp, n in sorted(signed.items()))
+    return Check(name, OK, f"{total} signed run(s): {keys}")
+
+
+# --- The passkey path (design 5.7) ------------------------------------------------
+
+
+def _passkey_settings(state: _State, passkey: PasskeySettings) -> Check:
+    """Check the passkey settings and the one passkey key of the signer.
+
+    `load_config()` already refused a bad rp_id, port or credential_id (then
+    doctor stops before each check, as for each facts.toml that is not valid).
+    """
+    name = "passkey settings"
+    approval = state.config.approval
+    if passkey.credential_id is None:
+        return Check(
+            name,
+            FAIL,
+            "[approval.passkey] has no credential_id. Run facts passkey enroll and "
+            "copy the credential_id into facts.toml.",
+        )
+    if state.signers_text is None or approval.signer is None:
+        return Check(name, WARN, "not checked: allowed_signers cannot be read")
+    if approval.namespace is None:
+        return Check(name, WARN, "not checked: [approval] has no namespace")
+    try:
+        blob = find_passkey_key(
+            state.signers_text, approval.signer, approval.namespace, passkey.rp_id
+        )
+    except PasskeyError as exc:
+        return Check(name, FAIL, f"{exc}.")
+    fingerprint = key_fingerprint(base64.b64encode(blob).decode("ascii"))
+    return Check(
+        name,
+        OK,
+        f"rp_id {passkey.rp_id}, port {passkey.port}, passkey key {fingerprint}",
+    )
+
+
+def port_is_free(port: int) -> bool:
+    """Return True when this process can bind 127.0.0.1:`port` now.
+
+    The bind has the same option as the approval server (`SO_REUSEADDR`), and
+    the socket closes at once. It connects to nothing.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((BIND, port))
+        except OSError:
+            return False
+    return True
+
+
+def _passkey_port(state: _State, passkey: PasskeySettings) -> Check:
+    name = "passkey port"
+    port = passkey.port
+    if port_is_free(port):
+        return Check(name, OK, f"{BIND}:{port} is free")
+    try:
+        info = read_info(state.repo) if is_held(state.repo) else None
+    except InputError as exc:
+        return Check(name, WARN, f"{BIND}:{port} is in use, and {exc}")
+    if info is not None and info.port == port:
+        return Check(
+            name,
+            OK,
+            f"{BIND}:{port} is used by the darzi approval server (process {info.pid})",
+        )
+    return Check(
+        name,
+        WARN,
+        f"{BIND}:{port} is used by another program, so the approval server "
+        "cannot start. Stop that program, or set another port in "
+        "[approval.passkey].",
+    )
+
+
+def _web_entries(config: dict[str, Any]) -> list[tuple[str, Any]]:
+    """Return the (host:port, web settings) pairs of a Tailscale Serve config.
+
+    The background settings are under "Web"; the settings of each foreground
+    `tailscale serve` are under "Foreground" -> <session> -> "Web".
+    """
+    configs: list[Any] = [config]
+    foreground: Any = config.get("Foreground")
+    if isinstance(foreground, dict):
+        configs += list(foreground.values())  # pyright: ignore[reportUnknownArgumentType]
+    pairs: list[tuple[str, Any]] = []
+    for one in configs:
+        web: Any = one.get("Web") if isinstance(one, dict) else None
+        if isinstance(web, dict):
+            pairs += [(str(k), v) for k, v in web.items()]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    return pairs
+
+
+def _proxy_port(proxy: str) -> int | None:
+    """Return the port of a proxy address to this computer, else None."""
+    if proxy.isdigit():
+        return int(proxy)
+    try:
+        parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK_PROXY_HOSTS:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    return port
+
+
+def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
+    """Return where `tailscale serve status --json` forwards `https://<rp_id>/`.
+
+    The result is ("none", None) with no entry for `<rp_id>:443`,
+    ("proxy", address) for a proxy of the path "/", and ("other", text) for
+    another handler. Raise ValueError when the shape is not known.
+    """
+    if not isinstance(status, dict):
+        raise ValueError("the status is not a JSON object")
+    config: dict[str, Any] = status  # pyright: ignore[reportUnknownVariableType]
+    wanted = f"{rp_id}:{HTTPS_PORT}"
+    for host_port, web in _web_entries(config):
+        if host_port.lower() != wanted:
+            continue
+        handlers: Any = web.get("Handlers") if isinstance(web, dict) else None
+        if not isinstance(handlers, dict):
+            raise ValueError(f"{wanted} has no Handlers object")
+        root: Any = handlers.get("/")  # pyright: ignore[reportUnknownMemberType]
+        if not isinstance(root, dict):
+            return "other", "no handler for the path /"
+        proxy: Any = root.get("Proxy")  # pyright: ignore[reportUnknownMemberType]
+        if isinstance(proxy, str) and proxy:
+            return "proxy", proxy
+        return "other", "the path / is not a proxy"
+    return "none", None
+
+
+def _tailscale_serve(tools: Tools, passkey: PasskeySettings) -> Check:
+    name = "Tailscale Serve"
+    rp_id, port = passkey.rp_id, passkey.port
+    page = f"https://{rp_id}"
+    hint = (
+        f"Run: tailscale serve --bg --https={HTTPS_PORT} http://{BIND}:{port} "
+        "(darzi does not change Tailscale)."
+    )
+    program = tools.find_tailscale()
+    if program is None:
+        return Check(name, WARN, f"not checked: no Tailscale program found. {hint}")
+    try:
+        code, out, err = tools.run(
+            [str(program), "serve", "status", "--json"], PROGRAM_TIMEOUT
+        )
+    except ProgramFailed as exc:
+        return Check(name, WARN, f"not checked: {exc}")
+    if code != 0:
+        reason = (err.strip().splitlines() or [f"exit code {code}"])[-1]
+        return Check(name, WARN, f"not checked: tailscale serve status: {reason}")
+    try:
+        kind, found = serve_forward(json.loads(out or "{}"), rp_id)
+    except (ValueError, RecursionError) as exc:
+        return Check(name, WARN, f"not checked: the status is not known ({exc})")
+    if kind == "none":
+        return Check(name, WARN, f"Tailscale Serve does not forward {page}. {hint}")
+    if kind == "other" or found is None:
+        return Check(
+            name, FAIL, f"{page} does not forward to {BIND}:{port}: {found}. {hint}"
+        )
+    if _proxy_port(found) == port:
+        return Check(name, OK, f"{page} forwards to {found}")
+    return Check(
+        name,
+        FAIL,
+        f"{page} forwards to {found}, not to {BIND}:{port}. {hint}",
+    )
 
 
 def _manifest(path: Path) -> dict[str, Any] | None:

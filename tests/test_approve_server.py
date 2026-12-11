@@ -296,6 +296,38 @@ def test_the_server_stops_idle_when_the_wall_clock_jumps(
         assert server.should_stop()
 
 
+def test_the_wall_clock_idle_time_stays_current_while_a_request_is_open(
+    root: Path, clock: Clock
+) -> None:
+    # The monotonic clock stops (the computer sleeps); only the wall clock
+    # moves. An open request keeps the server up on the wall clock too.
+    wall = Clock()
+    with started(root, clock, wall) as server:
+        wall.now += IDLE - 1
+        request_id = new_request(server, run_dir(root))
+        wall.now += 2
+        assert not server.should_stop()
+        assert open_page(server, request_id).reply.status == 200
+
+
+def test_prune_never_notes_a_last_open_time_after_now(root: Path, clock: Clock) -> None:
+    # The wall clock jumps to the end of the request, so the request expires
+    # while the monotonic clock is still at its start. The monotonic last-open
+    # time must be "now", not the monotonic expiry (which is in the future).
+    wall = Clock()
+    with started(root, clock, wall) as server:
+        request_id = new_request(server, run_dir(root))
+        wall.now += REQUEST_TTL
+        assert not server.should_stop()
+        assert request_id not in server.state.requests
+        # The wall clock goes back, so only the monotonic clock can stop it.
+        wall.now -= 2 * 60 * 60
+        clock.now += IDLE - 1
+        assert not server.should_stop()
+        clock.now += 1
+        assert server.should_stop()
+
+
 def test_a_second_use_of_a_target_is_refused(
     server: ApprovalServer, root: Path, pk: SoftPasskey
 ) -> None:
