@@ -64,6 +64,9 @@ HTML_TYPE = "text/html; charset=utf-8"
 TEXT_TYPE = "text/plain; charset=utf-8"
 PAGES = "pages"
 _PLACEHOLDER = re.compile(r"\{\{([a-z_]+)\}\}")
+_BLOCK_MARK = re.compile(r"\{\{[#/][a-z_]+\}\}")
+# A repeated block: {{#key}}...{{/key}}.
+_BLOCK = re.compile(r"\{\{#([a-z_]+)\}\}(.*?)\{\{/\1\}\}", re.S)
 # The fixed texts of a refused request. They hold nothing from the request.
 FIXED = {
     400: "Bad request.",
@@ -129,23 +132,54 @@ def csp(nonce: str) -> str:
     )
 
 
-def page(name: str, values: dict[str, str]) -> Response:
+def _check_keys(name: str, templates: list[str], values: dict[str, str]) -> None:
+    used: set[str] = set()
+    for template in templates:
+        used.update(_PLACEHOLDER.findall(template))
+    if used != set(values):
+        raise ValueError(f"the page {name} and its values do not agree")
+
+
+def _fill(template: str, values: dict[str, str]) -> str:
+    """Return `template` with each `{{key}}` replaced by the escaped value."""
+    return _PLACEHOLDER.sub(
+        lambda m: html.escape(values[m.group(1)], quote=True), template
+    )
+
+
+def page(
+    name: str,
+    values: dict[str, str],
+    blocks: dict[str, list[dict[str, str]]] | None = None,
+) -> Response:
     """Return the static page `pages/<name>.html` with each value in its place.
 
     Each `{{key}}` of the page gets `values[key]`, escaped with
-    `html.escape(quote=True)`; `{{nonce}}` gets a new nonce. A placeholder with
-    no value, or a value with no placeholder, raises ValueError.
+    `html.escape(quote=True)`; `{{nonce}}` gets a new nonce. A block
+    `{{#key}}...{{/key}}` is repeated once for each item of `blocks[key]`, and
+    each `{{field}}` inside it gets the escaped value of that field of the
+    item. A placeholder or a block with no value, or a value with no
+    placeholder or block, raises ValueError.
     """
     nonce = new_nonce()
     filled = {**values, "nonce": nonce}
     text = resources.files("darzi.runs").joinpath(PAGES, f"{name}.html")
     template = text.read_text(encoding="utf-8")
-    used = set(_PLACEHOLDER.findall(template))
-    if used != set(filled):
-        raise ValueError(f"the page {name} and its values do not agree")
-    body = _PLACEHOLDER.sub(
-        lambda m: html.escape(filled[m.group(1)], quote=True), template
-    )
+    blocks = blocks or {}
+    # re.split gives: text, key, inner, text, key, inner, ..., text.
+    pieces = _BLOCK.split(template)
+    outer, keys, inners = pieces[::3], pieces[1::3], pieces[2::3]
+    if len(set(keys)) != len(keys) or set(keys) != set(blocks):
+        raise ValueError(f"the page {name} and its blocks do not agree")
+    if any(_BLOCK_MARK.search(piece) for piece in outer + inners):
+        raise ValueError(f"the page {name} has a block that is not closed")
+    _check_keys(name, outer, filled)
+    body = _fill(outer[0], filled)
+    for key, inner, after in zip(keys, inners, outer[1:], strict=True):
+        for item in blocks[key]:
+            _check_keys(name, [inner], item)
+            body += _fill(inner, item)
+        body += _fill(after, filled)
     return Response(200, HTML_TYPE, body.encode("utf-8"), nonce)
 
 

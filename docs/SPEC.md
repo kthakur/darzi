@@ -200,9 +200,14 @@ command can read is invalid input: the command tests the keys before it runs the
 rules, prints a short message that names the key, and gives exit code 2. No
 command sends data outside the machine, except `new-run --url` (one
 fetch) and `doctor` (a release-tag lookup).
-`facts passkey enroll` listens on `127.0.0.1` only, at the port of
-`[approval.passkey]`; Tailscale Serve on the owner's private network forwards
-`https://<rp_id>` to it, so the owner's phone can open its page.
+`facts passkey enroll` and the approval server of `facts approve --request`
+listen on `127.0.0.1` only, at the port of `[approval.passkey]`; Tailscale
+Serve on the owner's private network forwards `https://<rp_id>` to it, so the
+owner's phone can open its page. The approve page is one static file of the
+package with inline JavaScript and no external URL. It shows, for each target,
+company and role from `run.yaml` (marked "not signed"), the review text, the
+first 12 characters of the content hash and the rule "Approve on the phone
+only".
 `doctor` also makes one local check: one GET to the health address of the
 Resume Matcher backend and one to its frontend, only after the loopback guard
 passes and the host name resolves to loopback addresses only.
@@ -226,6 +231,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts fit RUN` | Reads `requirements.json`, checks it, and writes `fit.json` with the rating (section 14) | New |
 | `facts render RUN --draft` | Renders `tailored.json` to a temporary PDF and prints the page count. Writes nothing in the run folder. | New |
 | `facts approve SELECTION` or `RUN` | Runs the checks, shows the full text, asks for yes, signs. Owner only. | Changed |
+| `facts approve --request PATH [PATH ...]` | Needs no terminal. Refuses without `[approval.passkey]`, a `credential_id` and one passkey key of the signer in `allowed_signers`. Sends only the target paths to the approval server (a background process; it starts one when none runs). The server runs the checks of `facts approve` for each target, makes no request when one target fails, and keeps the request in memory for 30 minutes. Prints one link, `https://<rp_id>/approve/<id>`. Only the owner's passkey, with user verification, signs. The server stops when no request is open for 30 minutes. `facts passkey enroll` refuses while it runs. | New (W-17.4) |
 | `facts passkey enroll [--test]` | Owner only, at a terminal. Serves the enroll page and prints the `allowed_signers` line, the fingerprint and the credential id of the new passkey. With `--test`, the owner signs a synthetic test record on the phone, and darzi verifies it with `allowed_signers`. Writes no file in the data root. | New (W-17.3) |
 | `facts finalize RUN` | Verifies the approval, makes the PDF and Word files, runs the round-trip check, writes `manifest.json`. Refuses a submitted run. | Changed |
 | `facts finalize RUN --handover` | The same, with no approval. `facts check` must have no errors. The manifest says `"signed": false`. | New |
