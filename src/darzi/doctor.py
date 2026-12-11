@@ -138,6 +138,17 @@ PROXY_FORM = re.compile(
     r"(?::(?P<port>[0-9]+))?"
     r"(?P<path>/[\x21-\x7e]*)?"
 )
+# The largest TCP port, and the most digits of a port that doctor reads.
+MAX_PORT = 65535
+MAX_PORT_DIGITS = 5
+# One DNS label: 1-63 ASCII letters, digits or "-", not "-" at the start or end.
+DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+# The fields of a Tailscale Serve HTTPHandler (tailscale/tailscale ipn/serve.go).
+# Tailscale serves the first non-empty field of SERVE_ORDER (serveWebHandler in
+# ipn/ipnlocal/serve.go): Text, then Redirect, then Path, then Proxy. An empty
+# string means "not set". AcceptAppCaps only adds headers to a proxy request.
+SERVE_ORDER = ("Text", "Redirect", "Path", "Proxy")
+HANDLER_KEYS = frozenset((*SERVE_ORDER, "AcceptAppCaps"))
 # The time limit of one connection in the port check, in seconds.
 PORT_PROBE_TIMEOUT = 0.5
 
@@ -836,28 +847,60 @@ def _web_entries(config: dict[str, Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
+def _port_number(text: str) -> int | None:
+    """Return the port of 1-65535 in ASCII digits `text`, or None.
+
+    The digit count is checked first, so a very long text never goes to int().
+    """
+    if not ASCII_PORT.fullmatch(text) or len(text) > MAX_PORT_DIGITS:
+        return None
+    number = int(text)
+    return number if 1 <= number <= MAX_PORT else None
+
+
+def _valid_host(host: str) -> bool:
+    """Return True for a bracketed IPv6 address or a host of valid DNS labels."""
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    labels = host.split(".")
+    return len(host) <= 253 and all(DNS_LABEL.fullmatch(one) for one in labels)
+
+
 def proxy_verdict(proxy: str, port: int) -> tuple[str, str]:
     """Return (OK, WARN or FAIL, detail) for a Tailscale Serve proxy address.
 
     OK: exactly a bare ASCII port, or http://127.0.0.1:<port> (also with no
     "http://", and with one optional "/" at the end), that is `port`.
     WARN: doctor cannot tell, because the address is not in `PROXY_FORM`
-    (spaces, a user part, a second port, a non-ASCII character and so on).
+    (spaces, a user part, a second port, a non-ASCII character and so on), the
+    port is not 1-65535 (or has more than 5 digits), or the host is not a
+    bracketed IPv6 address or valid DNS labels.
     FAIL: a well-formed address to another port, host, scheme or path;
     `localhost` is a FAIL too, because it can resolve to ::1 and reach another
     program.
     """
     want = f"{BIND}:{port}"
+    cannot_tell = WARN, f"doctor cannot tell where the proxy {proxy!r} goes"
     if ASCII_PORT.fullmatch(proxy):
-        if int(proxy) == port:
+        number = _port_number(proxy)
+        if number is None:
+            return cannot_tell
+        if number == port:
             return OK, f"forwards to {proxy}"
         return FAIL, f"forwards to port {proxy}, not to {want}"
     found = PROXY_FORM.fullmatch(proxy)
-    if found is None:
-        return WARN, f"doctor cannot tell where the proxy {proxy!r} goes"
+    if found is None or not _valid_host(found["host"]):
+        return cannot_tell
+    text = found["port"]
+    number = None if text is None else _port_number(text)
+    if text is not None and number is None:
+        return cannot_tell
     scheme = (found["scheme"] or "http").lower()
     host = found["host"].lower()
-    text = found["port"]
     if scheme != "http":
         return FAIL, f"forwards to {proxy}, not to http://{want}"
     if host == "localhost":
@@ -866,7 +909,7 @@ def proxy_verdict(proxy: str, port: int) -> tuple[str, str]:
             f"forwards to {proxy}: localhost can resolve to ::1 and reach "
             f"another program. Use {want}",
         )
-    if host != BIND or text is None or int(text) != port:
+    if host != BIND or number != port:
         return FAIL, f"forwards to {proxy}, not to {want}"
     if found["path"] not in (None, "/"):
         return FAIL, f"forwards to {proxy}, not to the path / of {want}"
@@ -877,11 +920,12 @@ def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
     """Return where `tailscale serve status --json` forwards `https://<rp_id>/`.
 
     The result is ("none", None) with no entry for `<rp_id>:443`,
-    ("proxy", address) for a proxy of the path "/", and ("other", text) for no
-    handler of "/" or a well-formed handler that is not a proxy (Text, Path).
-    Raise ValueError when doctor cannot tell: the shape is not known, the
-    handler of "/" is not an object, or its Proxy, Text or Path is not a
-    string.
+    ("proxy", address) when Tailscale serves the path "/" with its Proxy, and
+    ("other", text) for no handler of "/" or a handler that Tailscale serves
+    with a non-empty Text, Redirect or Path (Tailscale uses these before the
+    Proxy). Raise ValueError when doctor cannot tell: the shape is not known,
+    the handler of "/" is not an object, it has a key that is not a field of
+    a Tailscale HTTPHandler, a field has the wrong type, or no field is set.
     """
     if not isinstance(status, dict):
         raise ValueError("the status is not a JSON object")
@@ -898,17 +942,26 @@ def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
         root: Any = handlers["/"]
         if not isinstance(root, dict):
             raise ValueError("the handler of the path / is not an object")
-        if "Proxy" in root:
-            proxy: Any = root["Proxy"]
-            if not isinstance(proxy, str) or not proxy:
-                raise ValueError("the Proxy of the path / is not an address")
-            return "proxy", proxy
-        kinds = [root[key] for key in ("Text", "Path") if key in root]
-        if kinds:
-            if not all(isinstance(value, str) for value in kinds):
-                raise ValueError("the Text or Path of the path / is not a string")
-            return "other", "the path / is not a proxy"
-        raise ValueError("the handler of the path / has no known kind")
+        handler: dict[Any, Any] = root  # pyright: ignore[reportUnknownVariableType]
+        unknown = [key for key in handler if key not in HANDLER_KEYS]
+        if unknown:
+            raise ValueError(f"the handler of the path / has the key {unknown[0]!r}")
+        for key in SERVE_ORDER:
+            if key in handler and not isinstance(handler[key], str):
+                raise ValueError(f"the {key} of the path / is not a string")
+        caps: Any = handler.get("AcceptAppCaps", [])
+        if not isinstance(caps, list) or not all(
+            isinstance(one, str)
+            for one in caps  # pyright: ignore[reportUnknownVariableType]
+        ):
+            raise ValueError("the AcceptAppCaps of the path / is not a string list")
+        for key in SERVE_ORDER[:-1]:
+            if handler.get(key):
+                return "other", f"Tailscale serves the {key} of the path /, not a proxy"
+        proxy: str = handler.get("Proxy", "")
+        if not proxy:
+            raise ValueError("the handler of the path / has no Proxy address")
+        return "proxy", proxy
     return "none", None
 
 

@@ -1313,7 +1313,13 @@ def test_serve_to_localhost_fails_and_names_127_0_0_1(
 
 
 @pytest.mark.parametrize(
-    "handler", [{"Path": "/srv/www"}, {"Text": "hello"}, {"Text": "", "Path": "/x"}]
+    "handler",
+    [
+        {"Path": "/srv/www"},
+        {"Text": "hello"},
+        {"Text": "", "Path": "/x"},
+        {"Redirect": "https://example.com"},
+    ],
 )
 def test_a_root_handler_that_is_not_a_proxy_fails(
     ps: PasskeySetup, handler: dict[str, str]
@@ -1321,6 +1327,39 @@ def test_a_root_handler_that_is_not_a_proxy_fails(
     web = {f"{RP_ID}:443": {"Handlers": {"/": handler}}}
     ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
     assert ps.doctor()["Tailscale Serve"].status == FAIL
+
+
+@pytest.mark.parametrize("key", ["Text", "Redirect", "Path"])
+def test_text_redirect_or_path_before_a_good_proxy_fails(
+    ps: PasskeySetup, key: str
+) -> None:
+    # Tailscale serves Text, then Redirect, then Path, then Proxy: the first
+    # non-empty one wins, so the proxy is never used.
+    root = {"Proxy": f"http://127.0.0.1:{ps.port}", key: "/x"}
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == FAIL, check
+    assert f"Tailscale serves the {key} of the path /" in check.detail
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"Text": "", "Redirect": "", "Path": ""},
+        {"AcceptAppCaps": ["example.com/cap/mon"]},
+        {"AcceptAppCaps": []},
+    ],
+)
+def test_empty_fields_or_app_caps_beside_a_good_proxy_are_ok(
+    ps: PasskeySetup, extra: dict[str, Any]
+) -> None:
+    # An empty string means "not set" in Tailscale; AcceptAppCaps only adds
+    # headers to the proxy request.
+    root = {"Proxy": f"http://127.0.0.1:{ps.port}", **extra}
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    assert ps.doctor()["Tailscale Serve"].status == OK
 
 
 def test_no_root_handler_fails(ps: PasskeySetup) -> None:
@@ -1339,13 +1378,22 @@ def test_no_root_handler_fails(ps: PasskeySetup) -> None:
         {"Proxy": None},
         {"Proxy": ["http://127.0.0.1:8080"]},
         {"Proxy": ""},
-        {"Redirect": "https://example.com"},
         {},
         {"Text": None},
         {"Text": {}},
         {"Path": None},
         {"Path": {}},
         {"Text": "hello", "Path": 1},
+        {"Proxy": "http://127.0.0.1:8765", "Text": 5},
+        {"Proxy": "http://127.0.0.1:8765", "Redirect": 1},
+        {"Proxy": "http://127.0.0.1:8765", "Path": None},
+        {"Proxy": "http://127.0.0.1:8765", "Unknown": 1},
+        {"Proxy": "http://127.0.0.1:8765", "proxy": "http://127.0.0.1:1"},
+        {"Proxy": "http://127.0.0.1:8765", "AcceptAppCaps": "x"},
+        {"Proxy": "http://127.0.0.1:8765", "AcceptAppCaps": [1]},
+        {"Redirect": None},
+        {"Text": "", "Redirect": "", "Path": ""},
+        {"AcceptAppCaps": []},
     ],
 )
 def test_a_root_handler_of_an_unknown_shape_warns(ps: PasskeySetup, root: Any) -> None:
@@ -1394,6 +1442,29 @@ def test_a_proxy_port_that_is_not_ascii_digits_warns(
         "http://127.0.0.1:8765\n",
         "http://127.0.0.1:8765 /",
         "http://127.0.0.1\uff0e:8765",
+        "http://127.0.0.1:8765/ ",
+        "http://127.0.0.1:8765/\t",
+        "127.0.0.1:8765/ ",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:008765",
+        "99999",
+        "65536",
+        "0",
+        "008765",
+        "9" * 5000,
+        "http://127.0.0.1:" + "9" * 5000,
+        "http://.:8765",
+        "http://-:8765",
+        "http://[:]:8765",
+        "http://a..b:8765",
+        "http://-a.example:8765",
+        "http://a-.example:8765",
+        "http://" + "a" * 64 + ":8765",
+        "http://" + "a." * 127 + "a:8765",
+        "-8765",
+        "-8765/",
     ],
 )
 def test_proxy_verdict_warns_on_a_malformed_address(proxy: str) -> None:
@@ -1420,6 +1491,13 @@ def test_proxy_verdict_warns_on_a_malformed_address(proxy: str) -> None:
         ("http://127.0.0.1", FAIL),
         ("http://[::1]:8765", FAIL),
         ("http://LOCALHOST:8765", FAIL),
+        ("http://127.0.0.1:65535", FAIL),
+        ("http://127.0.0.1:1", FAIL),
+        ("65535", FAIL),
+        ("1", FAIL),
+        ("http://[::ffff:127.0.0.1]:8765", FAIL),
+        ("http://a-b.example:8765", FAIL),
+        ("http://" + "a" * 63 + ":8765", FAIL),
     ],
 )
 def test_proxy_verdict_on_a_well_formed_address(proxy: str, status: str) -> None:
