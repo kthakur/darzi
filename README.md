@@ -229,7 +229,7 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
   at the signer fingerprint in each `manifest.json`, at `facts doctor`
   (allowed_signers, key fingerprint, signer history) and at the git history
   of the data root.
-- **The passkey.** Only a passkey signature with user verification counts;
+- **The passkey.** A passkey signature counts only with user verification;
   no setting skips this rule. The page comes from your desktop, so an agent
   that breaks the rules could change what it shows.
 - **The key rules.** The key must have a passphrase. Use it for darzi only.

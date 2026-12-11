@@ -239,7 +239,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts fill-plan RUN` | Prints the only data that a form fill can use. Verifies the approval and the file hashes. Refuses a manifest with `"signed": false`. It prints only when each check passes, in this order: the run is a real `applications/<run>` folder of this data root with no link, the run lock is free, and the status is `finalized`; the signature approves `tailored.json` and the cover letter as read; the manifest says `"signed": true` and names this run, this content hash and this signer key; `out/` holds exactly the files that `finalize` writes, with the manifest hashes; the Word files built again are byte-equal and the round-trip check passes again; `answers.yaml` has no error; and `run.yaml` has an http or https `apply_url` whose host is not in `[form] blocked_hosts` (a missing `[form]` table is invalid input). | Port |
 | `facts submitted RUN` | Sets the status and the date in `run.yaml` | Changed |
 | `facts status` | Lists all runs: date, company, role, type, status | New |
-| `facts doctor` | Checks the renderer, LibreOffice, the signer key and its fingerprint | Changed |
+| `facts doctor` | Checks the renderer, LibreOffice, the signer key and its fingerprint, and the OpenSSH version; with `[approval.passkey]` also the passkey settings, the passkey port and Tailscale Serve (see "The passkey path") | Changed |
 | `facts workflow apply` | Prints `workflows/apply.md` | New |
 | `facts commit-run RUN [-m MSG]` | Makes one git commit on the current branch that holds only the files of `RUN`. Refuses (exit code 2, no commit, no change to the git index) a data root that is not the top folder of a git work tree, a run folder that is not a real `applications/<run>` folder with no link, a held run lock, a merge, rebase, cherry-pick or revert in progress, a staged or changed tracked path outside `RUN` (both names of a rename count), and each path named `answers.yaml`. Exit code 1 and no commit for an error of `facts validate`, or, when `manifest.json` exists, a file whose hash is not its manifest hash or another entry in `out/`. No change in `RUN`: exit code 0 and no commit. It does not push, does not open a pull request and does not change the branch. | New (W-15) |
 
@@ -413,13 +413,17 @@ and such an approval fails closed.
 `doctor`, when `[approval.passkey]` is present:
 
 - passkey settings: a `credential_id`, and exactly one passkey key of the
-  signer for `rp_id` in `allowed_signers` (else FAIL);
+  signer for `rp_id` in `allowed_signers` (else FAIL); WARN (not checked) when
+  `allowed_signers` cannot be read or `[approval]` has no namespace;
 - passkey port: free, or used by the darzi approval server (OK); used by
   another program (WARN);
 - Tailscale Serve (it runs `tailscale serve status --json`, a read only): OK
   when `https://<rp_id>` on port 443 forwards `/` to `127.0.0.1:<port>` or to
   the bare port; FAIL for each other place, also `localhost`, which can resolve
-  to `::1`; WARN when there is no forward or doctor cannot tell.
+  to `::1`. FAIL also when the entry for `<rp_id>:443` has no handler for `/`,
+  or when Tailscale serves a non-empty Text, Redirect or Path for `/`. WARN
+  when there is no entry for `<rp_id>:443`, no Tailscale program, or doctor
+  cannot tell the status shape or the proxy address.
 - `allowed_signers` lists each key of the signer with its fingerprint and marks
   the passkey. "signer history" accepts a run signed by any key of the signer.
 
