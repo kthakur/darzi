@@ -27,7 +27,9 @@ limit and a size limit. Tests give a mock transport and a fake resolver.
 
 The passkey checks (design 2026-12-05, section 5.7) run only when facts.toml
 has `[approval.passkey]`. The port check binds 127.0.0.1:<port> and closes the
-socket at once; it connects to nothing. The Tailscale check runs the local
+socket at once, then opens a TCP connection to 127.0.0.1:<port> and to
+[::1]:<port> and closes each at once with no data (see `port_is_free()`); it
+connects to no other host. The Tailscale check runs the local
 program `tailscale serve status --json` (a read; doctor never starts or changes
 Tailscale) through `run_program()`.
 """
@@ -104,8 +106,9 @@ PIN = re.compile(r"[0-9a-f]{7,64}")
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-", "sk-")
 
-# The version line of `ssh -V`, for example "OpenSSH_9.9p1, LibreSSL 3.3.6".
-OPENSSH_VERSION = re.compile(r"OpenSSH_(\d+)\.(\d+)")
+# The version line of `ssh -V`, for example "OpenSSH_9.9p1, LibreSSL 3.3.6" or,
+# on Windows, "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2".
+OPENSSH_VERSION = re.compile(r"OpenSSH_(?:for_Windows_)?(\d+)\.(\d+)")
 # OpenSSH reads webauthn signatures from 8.2, and SSHSIG files with CRLF line
 # ends from 9.5 (release notes of OpenSSH 8.2 and 9.5).
 OPENSSH_WEBAUTHN = (8, 2)
@@ -120,8 +123,11 @@ TAILSCALE_PATHS = (
     Path("/usr/bin/tailscale"),
 )
 HTTPS_PORT = "443"
-# The hosts of a Tailscale Serve proxy address that reach darzi on 127.0.0.1.
-LOOPBACK_PROXY_HOSTS = ("127.0.0.1", "localhost")
+# A port in a Tailscale Serve proxy address: ASCII digits only. (str.isdigit()
+# also accepts digits such as "³" that int() refuses.)
+ASCII_PORT = re.compile(r"[0-9]+")
+# The time limit of one connection in the port check, in seconds.
+PORT_PROBE_TIMEOUT = 0.5
 
 
 @dataclass(frozen=True)
@@ -715,11 +721,49 @@ def _passkey_settings(state: _State, passkey: PasskeySettings) -> Check:
     )
 
 
-def port_is_free(port: int) -> bool:
-    """Return True when this process can bind 127.0.0.1:`port` now.
+def _listener_at(family: socket.AddressFamily, host: str, port: int) -> bool:
+    """Return True when a program accepts a TCP connection at (host, port).
 
-    The bind has the same option as the approval server (`SO_REUSEADDR`), and
-    the socket closes at once. It connects to nothing.
+    The connection closes at once and sends no data. A refused connection, or
+    an address that this computer does not have (no IPv6), means no listener.
+    A connection that gets no answer in the time limit counts as a listener:
+    a full queue of a busy program gives that.
+    """
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    with sock:
+        sock.settimeout(PORT_PROBE_TIMEOUT)
+        try:
+            sock.connect((host, port))
+        except TimeoutError:
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def port_is_free(port: int) -> bool:
+    """Return True when the approval server can use `port` on 127.0.0.1 now.
+
+    Two steps:
+
+    1. Bind 127.0.0.1:`port` with the option of the approval server
+       (`SO_REUSEADDR`), and close the socket at once. This step finds each
+       socket that the server cannot bind next to. With `SO_REUSEADDR`, a
+       closed connection in TIME_WAIT does not stop the bind, on macOS and on
+       Linux, so TIME_WAIT never gives "in use". But on macOS this bind passes
+       when another program listens on 0.0.0.0, and on each system it passes
+       when the program listens on ::1 or ::.
+    2. Connect to 127.0.0.1:`port` and to [::1]:`port`, and close each at
+       once with no data. A listener on 127.0.0.1 or 0.0.0.0 accepts the first;
+       a listener on ::1 or :: accepts the second. A TIME_WAIT socket accepts
+       no connection, so this step also never gives "in use" for TIME_WAIT,
+       and the result is the same on macOS and Linux.
+
+    Binds without `SO_REUSEADDR` are not used: a TIME_WAIT socket makes them
+    fail, which gives a false "in use". The check connects to no other host.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -727,7 +771,9 @@ def port_is_free(port: int) -> bool:
             sock.bind((BIND, port))
         except OSError:
             return False
-    return True
+    if _listener_at(socket.AF_INET, BIND, port):
+        return False
+    return not (socket.has_ipv6 and _listener_at(socket.AF_INET6, "::1", port))
 
 
 def _passkey_port(state: _State, passkey: PasskeySettings) -> Check:
@@ -748,8 +794,9 @@ def _passkey_port(state: _State, passkey: PasskeySettings) -> Check:
     return Check(
         name,
         WARN,
-        f"{BIND}:{port} is used by another program, so the approval server "
-        "cannot start. Stop that program, or set another port in "
+        f"port {port} is used by another program on this computer (on "
+        "127.0.0.1, 0.0.0.0, ::1 or ::), so the approval server cannot start or "
+        "shares the port. Stop that program, or set another port in "
         "[approval.passkey].",
     )
 
@@ -772,28 +819,63 @@ def _web_entries(config: dict[str, Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
-def _proxy_port(proxy: str) -> int | None:
-    """Return the port of a proxy address to this computer, else None."""
+def _port_text(netloc: str) -> str | None:
+    """Return the text after the ":" of the port in `netloc`, or None."""
+    host_port = netloc.rpartition("@")[2]
+    if host_port.startswith("["):
+        host_port = host_port.partition("]")[2]
+    if ":" not in host_port:
+        return None
+    return host_port.rpartition(":")[2]
+
+
+def proxy_verdict(proxy: str, port: int) -> tuple[str, str]:
+    """Return (OK, WARN or FAIL, detail) for a Tailscale Serve proxy address.
+
+    OK: a bare port, or http://127.0.0.1:<port> with no path, that is `port`.
+    WARN: doctor cannot tell, because the port is not plain ASCII digits or
+    the address does not parse. FAIL: a well-formed address to another port,
+    host, scheme or path; `localhost` is a FAIL too, because it can resolve to
+    ::1 and reach another program.
+    """
+    want = f"{BIND}:{port}"
+    if ASCII_PORT.fullmatch(proxy):
+        if int(proxy) == port:
+            return OK, f"forwards to {proxy}"
+        return FAIL, f"forwards to port {proxy}, not to {want}"
     if proxy.isdigit():
-        return int(proxy)
+        return WARN, f"doctor cannot tell the port of the proxy {proxy!r}"
     try:
         parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
-        port = parts.port
+        host = parts.hostname
     except ValueError:
-        return None
-    if parts.scheme != "http" or parts.hostname not in LOOPBACK_PROXY_HOSTS:
-        return None
+        return WARN, f"doctor cannot tell where the proxy {proxy!r} goes"
+    text = _port_text(parts.netloc)
+    if text is not None and not ASCII_PORT.fullmatch(text):
+        return WARN, f"doctor cannot tell the port of the proxy {proxy!r}"
+    if parts.scheme != "http":
+        return FAIL, f"forwards to {proxy}, not to http://{want}"
+    if host == "localhost":
+        return (
+            FAIL,
+            f"forwards to {proxy}: localhost can resolve to ::1 and reach "
+            f"another program. Use {want}",
+        )
+    if host != BIND or text is None or int(text) != port:
+        return FAIL, f"forwards to {proxy}, not to {want}"
     if parts.path not in ("", "/") or parts.query or parts.fragment:
-        return None
-    return port
+        return FAIL, f"forwards to {proxy}, not to the path / of {want}"
+    return OK, f"forwards to {proxy}"
 
 
 def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
     """Return where `tailscale serve status --json` forwards `https://<rp_id>/`.
 
     The result is ("none", None) with no entry for `<rp_id>:443`,
-    ("proxy", address) for a proxy of the path "/", and ("other", text) for
-    another handler. Raise ValueError when the shape is not known.
+    ("proxy", address) for a proxy of the path "/", and ("other", text) for no
+    handler of "/" or a well-formed handler that is not a proxy (Text, Path).
+    Raise ValueError when doctor cannot tell: the shape is not known, the
+    handler of "/" is not an object, or its Proxy is not a string.
     """
     if not isinstance(status, dict):
         raise ValueError("the status is not a JSON object")
@@ -805,13 +887,19 @@ def serve_forward(status: Any, rp_id: str) -> tuple[str, str | None]:
         handlers: Any = web.get("Handlers") if isinstance(web, dict) else None
         if not isinstance(handlers, dict):
             raise ValueError(f"{wanted} has no Handlers object")
-        root: Any = handlers.get("/")  # pyright: ignore[reportUnknownMemberType]
-        if not isinstance(root, dict):
+        if "/" not in handlers:
             return "other", "no handler for the path /"
-        proxy: Any = root.get("Proxy")  # pyright: ignore[reportUnknownMemberType]
-        if isinstance(proxy, str) and proxy:
+        root: Any = handlers["/"]
+        if not isinstance(root, dict):
+            raise ValueError("the handler of the path / is not an object")
+        if "Proxy" in root:
+            proxy: Any = root["Proxy"]
+            if not isinstance(proxy, str) or not proxy:
+                raise ValueError("the Proxy of the path / is not an address")
             return "proxy", proxy
-        return "other", "the path / is not a proxy"
+        if "Text" in root or "Path" in root:
+            return "other", "the path / is not a proxy"
+        raise ValueError("the handler of the path / has no known kind")
     return "none", None
 
 
@@ -838,20 +926,21 @@ def _tailscale_serve(tools: Tools, passkey: PasskeySettings) -> Check:
     try:
         kind, found = serve_forward(json.loads(out or "{}"), rp_id)
     except (ValueError, RecursionError) as exc:
-        return Check(name, WARN, f"not checked: the status is not known ({exc})")
+        return Check(
+            name, WARN, f"not checked: doctor cannot tell the status shape ({exc})"
+        )
     if kind == "none":
         return Check(name, WARN, f"Tailscale Serve does not forward {page}. {hint}")
     if kind == "other" or found is None:
         return Check(
             name, FAIL, f"{page} does not forward to {BIND}:{port}: {found}. {hint}"
         )
-    if _proxy_port(found) == port:
-        return Check(name, OK, f"{page} forwards to {found}")
-    return Check(
-        name,
-        FAIL,
-        f"{page} forwards to {found}, not to {BIND}:{port}. {hint}",
-    )
+    status, detail = proxy_verdict(found, port)
+    if status == OK:
+        return Check(name, OK, f"{page} {detail}")
+    if status == WARN:
+        return Check(name, WARN, f"not checked: {detail}. {hint}")
+    return Check(name, FAIL, f"{page} {detail}. {hint}")
 
 
 def _manifest(path: Path) -> dict[str, Any] | None:

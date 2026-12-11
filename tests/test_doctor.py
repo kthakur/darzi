@@ -867,8 +867,40 @@ def pk() -> SoftPasskey:
     return SoftPasskey()
 
 
+# The real `connect` of a socket, before the autouse `no_network` fixture
+# replaces it. Only `loopback_connect` uses it.
+_REAL_CONNECT = socket.socket.connect
+LOOPBACK_HOSTS = ("127.0.0.1", "::1")
+
+
 @pytest.fixture
-def ps(setup: Setup, pk: SoftPasskey) -> PasskeySetup:
+def loopback_connect(
+    monkeypatch: pytest.MonkeyPatch, no_network: list[str]
+) -> list[tuple[str, int]]:
+    """Let a socket connect to 127.0.0.1 and ::1 only; return the list of them.
+
+    The port check of doctor connects to these two addresses (see
+    `doctor.port_is_free`). Each other address still fails the test, as with
+    the `no_network` fixture.
+    """
+    seen: list[tuple[str, int]] = []
+
+    def connect(sock: socket.socket, address: Any) -> None:
+        host, port = address[0], address[1]
+        if host not in LOOPBACK_HOSTS:
+            no_network.append("connect")
+            raise AssertionError(f"network call: connect to {host}")
+        seen.append((host, port))
+        _REAL_CONNECT(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    return seen
+
+
+@pytest.fixture
+def ps(
+    setup: Setup, pk: SoftPasskey, loopback_connect: list[tuple[str, int]]
+) -> PasskeySetup:
     return PasskeySetup(setup, pk)
 
 
@@ -1047,8 +1079,8 @@ def test_a_port_that_the_darzi_approval_server_uses_is_ok(ps: PasskeySetup) -> N
         lock_path(root).unlink(missing_ok=True)
 
 
-def test_port_is_free_binds_loopback_and_connects_to_nothing(
-    monkeypatch: pytest.MonkeyPatch,
+def test_port_is_free_binds_loopback_and_connects_only_to_loopback(
+    monkeypatch: pytest.MonkeyPatch, loopback_connect: list[tuple[str, int]]
 ) -> None:
     seen: list[tuple[str, Any]] = []
     real = socket.socket
@@ -1059,20 +1091,115 @@ def test_port_is_free_binds_loopback_and_connects_to_nothing(
             super().bind(address)
 
         def connect(self, address: Any) -> None:
-            seen.append(("connect", address))
-            raise AssertionError("doctor must not connect")
+            seen.append(("connect", address[:2]))
+            super().connect(address)
+
+        def send(self, *args: Any, **kwargs: Any) -> int:
+            raise AssertionError("doctor must send no data")
+
+        def sendall(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("doctor must send no data")
 
     port = _free_port()
     monkeypatch.setattr(doctor.socket, "socket", Spy)
     assert doctor.port_is_free(port)
-    assert seen == [("bind", ("127.0.0.1", port))]
+    expected: list[tuple[str, Any]] = [
+        ("bind", ("127.0.0.1", port)),
+        ("connect", ("127.0.0.1", port)),
+    ]
+    if socket.has_ipv6:
+        expected.append(("connect", ("::1", port)))
+    assert seen == expected
+    assert loopback_connect == [a for k, a in expected if k == "connect"]
+
+
+def _ipv6_loopback() -> bool:
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+IPV6 = pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback")
+
+
+def _free_port_on_both() -> int:
+    """Return a port that is free on 127.0.0.1 and, with IPv6, on ::1."""
+    for _ in range(50):
+        port = _free_port()
+        if not _ipv6_loopback():
+            return port
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.bind(("::1", port))
+        except OSError:
+            continue
+        return port
+    raise AssertionError("no free port")
+
+
+@pytest.mark.parametrize(
+    ("family", "host"),
+    [
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET, "0.0.0.0"),
+        pytest.param(socket.AF_INET6, "::1", marks=IPV6),
+        pytest.param(socket.AF_INET6, "::", marks=IPV6),
+    ],
+)
+@pytest.mark.usefixtures("loopback_connect")
+def test_port_is_free_sees_a_listener_on_each_loopback_address(
+    family: socket.AddressFamily, host: str
+) -> None:
+    port = _free_port_on_both()
+    assert doctor.port_is_free(port)
+    with socket.socket(family, socket.SOCK_STREAM) as other:
+        other.bind((host, port))
+        other.listen(1)
+        assert not doctor.port_is_free(port)
+    assert doctor.port_is_free(port)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", pytest.param("::1", marks=IPV6)])
+def test_a_listener_on_another_loopback_address_warns(
+    ps: PasskeySetup, host: str
+) -> None:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as other:
+        other.bind((host, ps.port))
+        other.listen(1)
+        check = ps.doctor()["passkey port"]
+    assert check.status == WARN and "another program" in check.detail
+
+
+@pytest.mark.usefixtures("loopback_connect")
+def test_a_port_in_time_wait_is_free() -> None:
+    port = _free_port_on_both()
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", port))
+        server.listen(1)
+        client = socket.socket()
+        client.connect(("127.0.0.1", port))
+        accepted, _ = server.accept()
+        # The side that closes first keeps its port (here `port`) in TIME_WAIT.
+        accepted.close()
+        assert client.recv(1) == b""
+        client.close()
+    # A plain bind (no SO_REUSEADDR) now fails: the port is in TIME_WAIT.
+    with socket.socket() as plain, pytest.raises(OSError):
+        plain.bind(("127.0.0.1", port))
+    assert doctor.port_is_free(port)
 
 
 # Tailscale Serve ---------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "proxy", ["http://127.0.0.1:{port}", "http://localhost:{port}/", "{port}"]
+    "proxy", ["http://127.0.0.1:{port}", "127.0.0.1:{port}/", "{port}"]
 )
 def test_serve_to_the_port_is_ok(ps: PasskeySetup, proxy: str) -> None:
     ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
@@ -1092,6 +1219,9 @@ def test_a_foreground_serve_to_the_port_is_ok(ps: PasskeySetup) -> None:
         "https+insecure://127.0.0.1:{port}",
         "http://192.0.2.10:{port}",
         "http://127.0.0.1:{port}/approve",
+        "http://127.0.0.1",
+        "{other}",
+        "http://[::1]:{port}",
     ],
 )
 def test_serve_to_another_place_fails(ps: PasskeySetup, proxy: str) -> None:
@@ -1101,10 +1231,82 @@ def test_serve_to_another_place_fails(ps: PasskeySetup, proxy: str) -> None:
     assert check.status == FAIL and "tailscale serve --bg" in check.detail
 
 
-def test_a_root_handler_that_is_not_a_proxy_fails(ps: PasskeySetup) -> None:
-    web = {f"{RP_ID}:443": {"Handlers": {"/": {"Path": "/srv/www"}}}}
+@pytest.mark.parametrize("proxy", ["http://localhost:{port}", "localhost:{port}/"])
+def test_serve_to_localhost_fails_and_names_127_0_0_1(
+    ps: PasskeySetup, proxy: str
+) -> None:
+    ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == FAIL
+    assert "::1" in check.detail and f"Use 127.0.0.1:{ps.port}" in check.detail
+
+
+@pytest.mark.parametrize(
+    "handler", [{"Path": "/srv/www"}, {"Text": "hello"}, {"Text": "", "Path": "/x"}]
+)
+def test_a_root_handler_that_is_not_a_proxy_fails(
+    ps: PasskeySetup, handler: dict[str, str]
+) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/": handler}}}
     ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
     assert ps.doctor()["Tailscale Serve"].status == FAIL
+
+
+def test_no_root_handler_fails(ps: PasskeySetup) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/other": {"Proxy": "http://127.0.0.1:1"}}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    assert ps.doctor()["Tailscale Serve"].status == FAIL
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "http://127.0.0.1:8080",
+        ["Proxy"],
+        None,
+        {"Proxy": 8080},
+        {"Proxy": None},
+        {"Proxy": ["http://127.0.0.1:8080"]},
+        {"Proxy": ""},
+        {"Redirect": "https://example.com"},
+        {},
+    ],
+)
+def test_a_root_handler_of_an_unknown_shape_warns(ps: PasskeySetup, root: Any) -> None:
+    web = {f"{RP_ID}:443": {"Handlers": {"/": root}}}
+    ps.base.answers["tailscale"] = (0, json.dumps({"Web": web}), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN, check
+    assert "doctor cannot tell" in check.detail
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "\u00b3",
+        "\u0663\u0660",
+        "http://127.0.0.1:\u00b3",
+        "127.0.0.1:\uff18\uff10",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1: 80",
+        "http://127.0.0.1:-1",
+        "http://127.0.0.1:{port}x",
+        "http://[::1",
+    ],
+)
+def test_a_proxy_port_that_is_not_ascii_digits_warns(
+    ps: PasskeySetup, proxy: str
+) -> None:
+    ps.base.answers["tailscale"] = (0, ps.status(proxy.format(port=ps.port)), "")
+    check = ps.doctor()["Tailscale Serve"]
+    assert check.status == WARN, check
+    assert "doctor cannot tell" in check.detail
+
+
+def test_proxy_verdict_never_raises_on_odd_digits() -> None:
+    assert doctor.proxy_verdict("\u00b3", 8080)[0] == WARN
+    assert doctor.proxy_verdict("8080", 8080)[0] == OK
+    assert doctor.proxy_verdict("8081", 8080)[0] == FAIL
 
 
 @pytest.mark.parametrize(
@@ -1144,6 +1346,9 @@ def test_no_tailscale_program_warns(ps: PasskeySetup) -> None:
         ("OpenSSH_9.9p1, LibreSSL 3.3.6", OK),
         ("OpenSSH_10.5p1, OpenSSL 3.5", OK),
         ("OpenSSH_9.5p1", OK),
+        ("OpenSSH_9.4p1", WARN),
+        ("OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2", OK),
+        ("OpenSSH_for_Windows_8.1p1", WARN),
         ("OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15", WARN),
         ("OpenSSH_8.1p1", WARN),
         ("no version here", WARN),
@@ -1161,7 +1366,14 @@ def test_the_openssh_version_without_a_passkey(
 
 @pytest.mark.parametrize(
     ("line", "status"),
-    [("OpenSSH_8.1p1", FAIL), ("OpenSSH_8.2p1", WARN), ("OpenSSH_9.9p1", OK)],
+    [
+        ("OpenSSH_8.1p1", FAIL),
+        ("OpenSSH_8.2p1", WARN),
+        ("OpenSSH_9.4p1", WARN),
+        ("OpenSSH_9.9p1", OK),
+        ("OpenSSH_for_Windows_8.1p1", FAIL),
+        ("OpenSSH_for_Windows_9.5p1", OK),
+    ],
 )
 def test_the_openssh_version_with_a_passkey(
     ps: PasskeySetup, line: str, status: str
@@ -1172,6 +1384,8 @@ def test_the_openssh_version_with_a_passkey(
 
 def test_openssh_version() -> None:
     assert doctor.openssh_version("OpenSSH_9.2p1 Debian") == (9, 2)
+    assert doctor.openssh_version("OpenSSH_for_Windows_9.5p1, LibreSSL") == (9, 5)
+    assert doctor.openssh_version("OpenSSH_for_Windows_8.1p1") == (8, 1)
     assert doctor.openssh_version(None) is None
 
 
