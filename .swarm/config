@@ -1,0 +1,43 @@
+# swarm-manager config. One setting per line: key=value. Lines with # are comments.
+# The gate hook reads this file only when it is named .swarm/config.
+
+# ask = every `gh pr merge` gives the owner a permission prompt. auto = no prompt.
+merge_approval=ask
+
+# Parallel builders. Start at 1. Only the owner raises it.
+max_builders=1
+
+# Verifier: codex (default) or claude.
+verifier=codex
+# Empty = Codex's default model.
+codex_model=
+# Runs in the verify worktree before Codex, with network (Codex has none).
+verify_setup=uv sync --locked
+
+# Required CI checks: must be green on the exact commit before it moves forward.
+required_check=check@github-actions
+required_check=check-py314@github-actions
+
+# Protected: gates, rules, constraints. A trailing / means a whole folder.
+protected=.github/
+protected=.claude/
+protected=AGENTS.md
+protected=CLAUDE.md
+protected=docs/MANAGER.md
+protected=docs/GATES.md
+protected=.swarm/config
+protected=pyproject.toml
+protected=uv.lock
+protected=scripts/pre-push
+protected=scripts/privacy_scan.py
+protected=tests/test_privacy_gate.py
+
+# Sensitive: owner-only areas.
+sensitive=docs/SPEC.md
+sensitive=src/darzi/runs/signing.py
+sensitive=src/darzi/runs/approve.py
+sensitive=src/darzi/runs/approve_lock.py
+sensitive=src/darzi/runs/approve_server.py
+sensitive=src/darzi/runs/passkey.py
+sensitive=src/darzi/runs/enroll.py
+sensitive=src/darzi/runs/finalize.py
