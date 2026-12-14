@@ -1,0 +1,27 @@
+# The owner reviews each change to a gate, a rule file or a sensitive path.
+
+# Gates, rules, constraints
+/.github/                        @kthakur
+/.claude/                        @kthakur
+/AGENTS.md                       @kthakur
+/CLAUDE.md                       @kthakur
+/docs/MANAGER.md                 @kthakur
+/docs/GATES.md                   @kthakur
+/docs/SPEC.md                    @kthakur
+/.swarm/config                   @kthakur
+/pyproject.toml                  @kthakur
+/uv.lock                         @kthakur
+
+# Privacy gates
+/scripts/pre-push                @kthakur
+/scripts/privacy_scan.py         @kthakur
+/tests/test_privacy_gate.py      @kthakur
+
+# The approval chain
+/src/darzi/runs/signing.py       @kthakur
+/src/darzi/runs/approve.py       @kthakur
+/src/darzi/runs/approve_lock.py  @kthakur
+/src/darzi/runs/approve_server.py @kthakur
+/src/darzi/runs/passkey.py       @kthakur
+/src/darzi/runs/enroll.py        @kthakur
+/src/darzi/runs/finalize.py      @kthakur
