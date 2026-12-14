@@ -11,13 +11,15 @@
 /.swarm/config                   @kthakur
 /pyproject.toml                  @kthakur
 /uv.lock                         @kthakur
+/.python-version                 @kthakur
 
 # Privacy gates
 /scripts/pre-push                @kthakur
 /scripts/privacy_scan.py         @kthakur
 /tests/test_privacy_gate.py      @kthakur
 
-# The approval chain
+# The approval chain, and the runs modules it depends on
+/src/darzi/runs/                 @kthakur
 /src/darzi/runs/signing.py       @kthakur
 /src/darzi/runs/approve.py       @kthakur
 /src/darzi/runs/approve_lock.py  @kthakur
