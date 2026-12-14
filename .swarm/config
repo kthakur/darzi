@@ -8,7 +8,7 @@ merge_approval=ask
 max_builders=1
 
 # Verifier: codex (default) or claude.
-verifier=codex
+verifier=claude
 # Empty = Codex's default model.
 codex_model=
 # Runs in the verify worktree before Codex, with network (Codex has none).

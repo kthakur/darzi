@@ -57,29 +57,43 @@ and comment is written to a file, scanned, and posted only on exit 0.
 
 ## Branch protection on main (the owner sets this)
 
-- Require a pull request before merging
+- Require a pull request before merging, with 0 approvals
 - Require the status checks `check` and `check-py314`
-- Require review from Code Owners (for protected and sensitive paths)
 - Do not allow bypassing the above settings
 - Block force pushes
 
+Review from Code Owners stays off. The owner is the only code owner, and
+GitHub does not let an author approve their own pull request. The owner's
+check is the merge prompt of the swarm gate (`merge_approval=ask`).
+
 Check (read only): `gh api repos/{owner}/{repo}/branches/main/protection`
 
-State on 2026-12-12: the required check is `check` only; no pull request rule;
-the rules apply to administrators; force pushes are blocked.
+State on 2026-12-14 (read back): required checks `check` and `check-py314`;
+pull request required, 0 approvals; code-owner review off; the rules apply to
+administrators; force pushes are blocked.
 
 ## Permission setup
 
-Not decided yet (Phase 3). Record here what the owner approved:
+Approved by the owner on 2026-12-14:
 
-- Sandbox: on / off. Auto-allow: on / off.
-- Network hosts:
-- Extra write folders:
-- excludedCommands:
-- Allow rules added:
-- Ask rules removed (the gate covers them):
+- Sandbox: off. The tests need LibreOffice, `ssh-keygen`, subprocesses and
+  the uv cache. In the Codex sandbox the same suite gave 13 failures and 265
+  errors, so the Claude sandbox would likely block them too.
+- Network hosts, extra write folders, excludedCommands: none (no sandbox).
+- Allow rules added in `.claude/settings.local.json`: `uv run`,
+  `gh run view`, `gh run list`, `gh run watch`, `gh pr view`,
+  `gh pr checks`, `gh issue view`. None of them merges or changes settings.
+- Ask rules removed: none (there were none).
 
 The deny rule for the private data root in `.claude/settings.local.json` stays.
+
+## Verifier
+
+`verifier=claude` in `.swarm/config` (owner, 2026-12-14). Codex in its
+`workspace-write` sandbox cannot run the suite: `uv run` cannot write the uv
+cache, and the direct run gave 13 failures and 265 errors that pass outside
+the sandbox. Codex would only report `blocked`. Codex gets no wider access,
+because it could then reach GitHub.
 
 ## Local gate config
 
