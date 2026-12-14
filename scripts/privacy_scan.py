@@ -10,6 +10,10 @@ A finding gives the commit, the file and the line number. It never gives the
 term, so the output is safe to show to an agent. `--show-terms` also shows the
 term; it is for the owner only, and the hook does not use it.
 
+`--text PATH` scans one text file (`-` for standard input) with the same term
+list, for example an issue body before it is posted. A finding gives the line
+number only.
+
 Exit codes: 0 = no finding, 1 = a finding, or the scan could not run.
 """
 
@@ -421,19 +425,79 @@ def report(findings: list[Finding], show_terms: bool) -> str:
     return "\n".join(lines)
 
 
+def scan_text_mode(
+    source: str, show_terms: bool, stdin: Iterable[str] | None = None
+) -> int:
+    """Scan one text (a file, or standard input for "-"). Return the exit code.
+
+    The term list is the one of the pre-push mode. The output gives line
+    numbers only; it gives the term only when `show_terms` is set.
+    """
+    try:
+        root_env = os.environ.get("DARZI_DATA_ROOT", "").strip()
+        if not root_env:
+            raise ScanError("DARZI_DATA_ROOT is not set. Set it to the real data root.")
+        root = Path(root_env).expanduser()
+        if not root.is_dir():
+            raise ScanError("DARZI_DATA_ROOT is not a folder. Correct it.")
+        patterns = build_patterns(root)
+        allow = frozenset(_lines(root / ALLOW_FILE))
+        if source == "-":
+            text = "".join(stdin if stdin is not None else sys.stdin)
+        else:
+            path = Path(source)
+            if not path.is_file():
+                raise ScanError("The text file is not found. Give the path of a file.")
+            text = path.read_bytes().decode("utf-8", errors="replace")
+    except ScanError as exc:
+        print(f"privacy scan: {exc} Text not scanned.", file=sys.stderr)
+        return 1
+    found = scan_text(text, patterns, allow, None)
+    if not found:
+        print("privacy scan: text scanned, no findings.", file=sys.stderr)
+        return 0
+    lines: list[str] = []
+    seen: set[int] = set()
+    for line, hit, label in found:
+        if line in seen and not show_terms:
+            continue
+        seen.add(line)
+        out = f"privacy scan: text, line {line}: private data."
+        if show_terms:
+            out += f" Found {hit!r} (term {label!r})."
+        lines.append(out)
+    lines.append(
+        f"privacy scan: text stopped ({len(lines)} findings). Remove the private "
+        "data from the text, or ask the owner to add an allow-list entry."
+    )
+    print("\n".join(lines), file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None, stdin: Iterable[str] | None = None) -> int:
-    """Run the scan as the pre-push hook does. Return the exit code."""
+    """Run the scan as the pre-push hook does, or on one text. Return the exit code."""
     parser = argparse.ArgumentParser(
         description="Stop a push that holds a private term from the data root."
     )
-    parser.add_argument("remote", help="remote name (from git)")
+    parser.add_argument("remote", nargs="?", help="remote name (from git)")
     parser.add_argument("url", nargs="?", default="", help="remote URL (from git)")
     parser.add_argument(
         "--show-terms",
         action="store_true",
         help="also show each term (for the owner only)",
     )
+    parser.add_argument(
+        "--text",
+        metavar="PATH",
+        help="scan this text file ('-' for standard input) instead of a push",
+    )
     args = parser.parse_args(argv)
+    if args.text is not None:
+        if args.remote is not None:
+            parser.error("--text takes no remote. Give only --text PATH.")
+        return scan_text_mode(args.text, args.show_terms, stdin)
+    if args.remote is None:
+        parser.error("the following arguments are required: remote")
     try:
         root_env = os.environ.get("DARZI_DATA_ROOT", "").strip()
         if not root_env:
