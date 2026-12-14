@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # item, integration and gate-proof are swarm ticket, integration and gate-proof branches (see docs/GATES.md).
+    branches: [main, "item/**", "integration/**", "gate-proof/**"]
     tags: ["v*"]
 
 permissions:
