@@ -1,0 +1,328 @@
+"""The Apple Mail reader (docs/SPEC.md section 16, E-3).
+
+The reader reads the `.emlx` files of the `.mbox` folders that match the
+`include` globs of the source. It never changes a file.
+
+An `.emlx` file is a decimal byte count on line 1, then that many bytes of an
+RFC 822 message, then an XML plist. The reader reads only the message.
+"""
+
+import dataclasses
+import email
+import email.policy
+import fnmatch
+import os
+from collections.abc import Sequence
+from datetime import UTC
+from email.message import EmailMessage, MIMEPart
+from email.utils import getaddresses, parsedate_to_datetime
+from html.parser import HTMLParser
+from pathlib import Path, PurePosixPath
+
+from darzi.evidence import Item, ReadResult
+from darzi.evidence.config import HoldRule, SourceConfig
+from darzi.evidence.rules import Decision, apply, match_rule
+from darzi.paths import is_dir
+
+MBOX_SUFFIX = ".mbox"
+EMLX_SUFFIX = ".emlx"
+
+
+class _BadEmlx(Exception):
+    """An `.emlx` file that the reader cannot read."""
+
+
+def _mail_files(root: Path, errors: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Return (folder, relative path) of each `.emlx` file under `root`, sorted.
+
+    The folder is the path of the nearest `.mbox` folder above the file,
+    relative to `root`. A file with no `.mbox` folder above it is not mail.
+    The walk does not follow links. A folder that cannot be listed adds one
+    entry to `errors`.
+    """
+
+    def unreadable(exc: OSError) -> None:
+        where = str(exc.filename) if exc.filename else str(root)
+        errors.append(
+            (where, f"The mail folder {where} cannot be read: {exc.strerror}.")
+        )
+
+    found: list[tuple[str, str]] = []
+    for here, dirs, files in os.walk(root, onerror=unreadable):
+        dirs.sort()
+        rel = PurePosixPath(Path(here).relative_to(root).as_posix())
+        parts = rel.parts
+        mbox = [i for i, p in enumerate(parts) if p.endswith(MBOX_SUFFIX)]
+        if not mbox:
+            continue
+        folder = PurePosixPath(*parts[: mbox[-1] + 1]).as_posix()
+        for name in sorted(files):
+            if name.endswith(EMLX_SUFFIX):
+                found.append((folder, (rel / name).as_posix()))
+    found.sort(key=lambda f: f[1])
+    return found
+
+
+def _included(folder: str, include: Sequence[str]) -> bool:
+    """Return True when `folder` matches one of the globs in `include`."""
+    return any(fnmatch.fnmatchcase(folder, glob) for glob in include)
+
+
+def _message(path: Path) -> EmailMessage:
+    """Return the message of the `.emlx` file `path`, or raise _BadEmlx."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise _BadEmlx(f"cannot be read: {exc.strerror}") from exc
+    first, newline, rest = data.partition(b"\n")
+    count = first.strip()
+    if not newline or not count.isdigit():
+        raise _BadEmlx("line 1 is not a byte count; this is not an .emlx file")
+    size = int(count)
+    if len(rest) < size:
+        raise _BadEmlx(
+            f"has {len(rest)} bytes of message, not {size}; the file is partial"
+        )
+    return email.message_from_bytes(rest[:size], policy=email.policy.default)
+
+
+def _header(msg: EmailMessage, name: str) -> str:
+    value = msg.get(name)
+    return "" if value is None else " ".join(str(value).split())
+
+
+def _date(msg: EmailMessage) -> str:
+    """Return the `Date` of `msg` as ISO 8601 in UTC, or "" when it has none."""
+    text = _header(msg, "Date")
+    if not text:
+        return ""
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _addresses(msg: EmailMessage, name: str) -> list[str]:
+    """Return the mail addresses in the header `name`, in lower case."""
+    pairs = getaddresses([str(v) for v in msg.get_all(name, [])])
+    return [addr.lower() for _, addr in pairs if addr]
+
+
+def _ids(text: str) -> list[str]:
+    """Return the message ids in `text`, without the angle brackets."""
+    return [i.strip("<>") for i in text.split() if i.strip("<>")]
+
+
+def _thread(msg: EmailMessage, ref: str) -> str:
+    """Return the first id of References, else In-Reply-To, else `ref`."""
+    for name in ("References", "In-Reply-To"):
+        ids = _ids(_header(msg, name))
+        if ids:
+            return ids[0]
+    return ref
+
+
+class _TextOfHtml(HTMLParser):
+    """Collect the text of an HTML document: no tags, scripts or styles."""
+
+    _HIDDEN = ("script", "style", "head", "title")
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._HIDDEN:
+            self._hidden += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden:
+            self.parts.append(data)
+
+
+def _strip_tags(html: str) -> str:
+    """Return the text of `html` with the tags removed."""
+    parser = _TextOfHtml()
+    parser.feed(html)
+    parser.close()
+    return " ".join(" ".join(parser.parts).split())
+
+
+def _content(part: MIMEPart) -> str:
+    """Return the text of `part`. An unknown charset is read as UTF-8."""
+    try:
+        content = part.get_content()
+    except LookupError:
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            return ""
+        return payload.decode("utf-8", errors="replace")
+    return content if isinstance(content, str) else ""
+
+
+def _body(msg: EmailMessage) -> str:
+    """Return the text/plain part, else the text/html part without tags."""
+    part = msg.get_body(preferencelist=("plain",))
+    if part is not None:
+        return _content(part)
+    part = msg.get_body(preferencelist=("html",))
+    return "" if part is None else _strip_tags(_content(part))
+
+
+def _attachments(msg: EmailMessage) -> list[str]:
+    """Return the file names of the parts of `msg`, in message order."""
+    names: list[str] = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        name = part.get_filename()
+        if name:
+            names.append(" ".join(name.split()))
+    return names
+
+
+def _unique_ref(ref: str, taken: set[str]) -> str:
+    """Return `ref`, or `ref#N` with the lowest N from 2 that is not taken.
+
+    The reader reads the files in the order of their relative paths, so the
+    same files give the same refs. `taken` gets the returned ref.
+    """
+    unique = ref
+    n = 1
+    while unique in taken:
+        n += 1
+        unique = f"{ref}#{n}"
+    taken.add(unique)
+    return unique
+
+
+def _unopened(src: SourceConfig, folder: str, rel: str, ref: str) -> Item:
+    """Return the item of a mail file that a `never_open` rule keeps closed.
+
+    The reader knows only the folder and the path: the ref is the path.
+    """
+    return Item(
+        source=src.id,
+        kind="mail",
+        ref=ref,
+        date="",
+        title="",
+        people="",
+        folder=folder,
+        path=rel,
+        thread=ref,
+        attachments="",
+        sent_by_owner=False,
+        status="indexed",
+        rule="",
+        text="",
+        error="",
+    )
+
+
+def _item(
+    src: SourceConfig,
+    folder: str,
+    rel: str,
+    msg: EmailMessage,
+    owners: frozenset[str],
+    text_limit: int,
+) -> tuple[Item, dict[str, str]]:
+    """Return the item of `msg` (status `indexed`) and the fields for the rules.
+
+    The item has the text; `apply` decides if the text stays.
+    """
+    ref = _header(msg, "Message-ID").strip("<>") or rel
+    sender = _header(msg, "From")
+    people = ", ".join(v for v in (sender, _header(msg, "To"), _header(msg, "Cc")) if v)
+    body = _body(msg)
+    names = ", ".join(_attachments(msg))
+    item = Item(
+        source=src.id,
+        kind="mail",
+        ref=ref,
+        date=_date(msg),
+        title=_header(msg, "Subject"),
+        people=people,
+        folder=folder,
+        path=rel,
+        thread=_thread(msg, ref),
+        attachments=names,
+        sent_by_owner=bool(set(_addresses(msg, "From")) & owners),
+        status="indexed",
+        rule="",
+        text=body[:text_limit],
+        error="",
+    )
+    fields = {
+        "subject": item.title,
+        "body": body,
+        "folder": folder,
+        "name": names,
+        "from": sender,
+    }
+    return item, fields
+
+
+def read_mail(
+    src: SourceConfig,
+    rules: Sequence[HoldRule],
+    decisions: Sequence[Decision],
+    text_limit: int,
+) -> ReadResult:
+    """Read the Apple Mail source `src` and return its items and errors.
+
+    Only the `.mbox` folders that match a glob in `src.include` are read. A
+    file that the reader cannot read is one error entry. The text of an item
+    goes into the item only through the owner's decisions (`apply`).
+    """
+    result = ReadResult()
+    if src.kind != "mail":
+        where = str(src.path)
+        result.errors.append(
+            (where, f"The source {src.id} is of kind {src.kind}, not mail.")
+        )
+        return result
+    if not is_dir(src.path):
+        where = str(src.path)
+        result.errors.append(
+            (where, f"The mail folder {where} does not exist. Fix the source path.")
+        )
+        return result
+    owners = frozenset(a.lower() for a in src.owner_addresses)
+    taken: set[str] = set()
+    closed = [r for r in rules if r.never_open]
+    for folder, rel in _mail_files(src.path, result.errors):
+        if not _included(folder, src.include):
+            continue
+        rule = match_rule(closed, {"folder": folder, "name": PurePosixPath(rel).name})
+        if rule is not None:
+            item = _unopened(src, folder, rel, _unique_ref(rel, taken))
+            kept = apply(item, rule, decisions)
+            if kept is not None:
+                result.items.append(kept)
+            continue
+        try:
+            msg = _message(src.path / rel)
+            item, fields = _item(src, folder, rel, msg, owners, text_limit)
+        except _BadEmlx as exc:
+            result.errors.append((rel, f"The mail file {rel} {exc}."))
+            continue
+        except Exception as exc:  # noqa: BLE001 - one bad mail is one error
+            result.errors.append(
+                (rel, f"The mail file {rel} cannot be parsed: {type(exc).__name__}.")
+            )
+            continue
+        item = dataclasses.replace(item, ref=_unique_ref(item.ref, taken))
+        kept = apply(item, match_rule(rules, fields), decisions)
+        if kept is not None:
+            result.items.append(kept)
+    return result
