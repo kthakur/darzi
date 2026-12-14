@@ -53,7 +53,7 @@ SYNTHETIC_RENDER = RenderSettings(
 )
 
 # Each section of docs/SPEC.md section 5.
-SECTIONS = {"owner", "approval", "render", "form", "fit", "handover"}
+SECTIONS = {"owner", "approval", "render", "form", "fit", "handover", "evidence"}
 
 
 def _write(tmp_path: Path, text: str) -> Path:

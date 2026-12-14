@@ -34,3 +34,42 @@ yellow = 0.4
 
 [handover]
 copy_to = ""
+
+# The evidence index (docs/SPEC.md section 16). The index path does not exist
+# on purpose. The source paths are relative to this data root, under
+# tests/data/evidence/.
+[evidence]
+index = "/nonexistent/darzi-test/evidence.db"
+text_limit = 20000
+
+[[evidence.source]]
+id = "mail-test"
+kind = "mail"
+path = "evidence/mail"
+include = ["Acme.mbox/*"]
+owner_addresses = ["test.person@example.com"]
+
+[[evidence.source]]
+id = "git-test"
+kind = "git"
+path = "evidence/git"
+include = ["*"]
+owner_addresses = ["test.person@example.com"]
+
+[[evidence.source]]
+id = "files-test"
+kind = "files"
+path = "evidence/files"
+include = ["*"]
+
+[[evidence.hold]]
+rule = "pay"
+words = ["salary", "payslip"]
+fields = ["subject", "body", "name"]
+never_open = false
+
+[[evidence.hold]]
+rule = "creds"
+words = ["passwords"]
+fields = ["name", "folder"]
+never_open = true
