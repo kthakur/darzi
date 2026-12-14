@@ -28,13 +28,18 @@ CI runs on GitHub-hosted runners only. Never connect a self-hosted runner.
 Each CI job name below is a `required_check=` line in `.swarm/config`.
 `ci-evidence.sh <sha>` accepts a commit only when all of them are green on it.
 
-| Gate | What it checks | CI job (required check) | Fails when the tool is missing? | Proven red (run URL) |
+| Gate | What it checks | CI job (required check) | Fails when the tool is missing? | Proven red |
 |---|---|---|---|---|
-| lint | `uv run ruff check`, `uv run ruff format --check` | `check` | yes | not yet (Phase 3) |
-| types | `uv run pyright`, strict mode | `check` | yes | not yet (Phase 3) |
-| tests | `uv run pytest` on Python 3.12 | `check` | yes | not yet (Phase 3) |
-| generic privacy gate | `tests/test_privacy_gate.py`: no email address outside `example.com` and `example.org`, no phone number outside 555-0100 to 555-0199, in `src/`, `tests/`, `docs/`, `scripts/` | `check` (part of pytest) | yes | not yet (Phase 3) |
-| tests on 3.14 | `uv run pytest` on Python 3.14 | `check-py314` | yes | not yet (Phase 3) |
+| lint | `uv run ruff check`, `uv run ruff format --check` | `check` | yes | 2026-12-13: `check` failed at `ruff check`; in a second proof, at `ruff format --check` |
+| types | `uv run pyright`, strict mode | `check` | yes | 2026-12-13: `check` failed at `pyright` |
+| tests | `uv run pytest` on Python 3.12 | `check` | yes | 2026-12-13: both jobs failed at `pytest`, only the proof test |
+| generic privacy gate | `tests/test_privacy_gate.py`: no email address outside `example.com` and `example.org`, no phone number outside 555-0100 to 555-0199, in `src/`, `tests/`, `docs/`, `scripts/` | `check` (part of pytest) | yes | 2026-12-13: both jobs failed at `pytest`, only `test_privacy_gate` |
+| tests on 3.14 | `uv run pytest` on Python 3.14 | `check-py314` | yes | 2026-12-13: `check-py314` failed at `pytest`; `check` stayed green |
+
+Each proof was a `gate-proof/<gate>` branch from `main` with one commit that
+broke only that gate. Each run failed at the expected job and step. The
+branches were deleted and never merged. The CI run IDs are in the manager's
+local ledger, not here.
 
 ## Local privacy gate (the owner's computer only)
 
