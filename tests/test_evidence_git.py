@@ -517,9 +517,7 @@ def test_linked_objects_or_refs_outside_is_one_error(tmp_path: Path, part: str) 
     moved = tmp_path / "moved"
     target.rename(moved)
     target.symlink_to(real / ".git" / part if part == "refs" else moved)
-    res = read(archive)
-    assert res.items == []
-    assert len(res.errors) == 1 and "outside" in res.errors[0][1]
+    bad_link(read(archive), part)
 
 
 @pytest.mark.parametrize(
@@ -531,7 +529,9 @@ def test_linked_objects_or_refs_outside_is_one_error(tmp_path: Path, part: str) 
         ("gitdir: {inside}\tx", "control character"),
         ("gitdir:{inside}\n", "does not start with"),
         (" gitdir: {inside}\n", "does not start with"),
-        ("gitdir: \n", "does not start with"),
+        ("gitdir: \n", "is empty"),
+        ("gitdir: {inside} \n", "white space at the start or the end"),
+        ("gitdir: {inside}x　y\n", "white space that is not ASCII"),
     ],
 )
 def test_odd_gitdir_file_is_one_error(
@@ -552,16 +552,158 @@ def test_odd_gitdir_file_is_one_error(
     assert len(logs(calls)) == 1
 
 
-def test_gitdir_file_with_trailing_space_is_read(tmp_path: Path) -> None:
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\n\n", ""])
+def test_gitdir_file_with_trailing_newlines_is_read(tmp_path: Path, end: str) -> None:
     archive = tmp_path / "archive"
     repo = acme(archive)
     (archive / "same").mkdir()
     (archive / "same" / ".git").write_text(
-        f"gitdir: {repo / '.git'}  \n\n", encoding="utf-8"
+        f"gitdir: {repo / '.git'}{end}", encoding="utf-8", newline=""
     )
     res = read(archive)
     assert res.errors == []
     assert {i.folder for i in res.items} == {"acme", "same"}
+
+
+def test_gitdir_file_with_trailing_space_is_one_error(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    (archive / "same").mkdir()
+    (archive / "same" / ".git").write_text(
+        f"gitdir: {repo / '.git'}  \n", encoding="utf-8"
+    )
+    res = read(archive)
+    assert len(res.items) == 3
+    assert [w for w, _ in res.errors] == ["same"]
+    assert "white space at the start or the end" in res.errors[0][1]
+
+
+def bad_link(res: ReadResult, where: str) -> None:
+    """Assert that `res` has one error: a link in the git dir, at `where`."""
+    assert res.items == []
+    assert len(res.errors) == 1
+    assert f"has a link: {where}" in res.errors[0][1]
+
+
+def test_symlinked_head_is_one_error(tmp_path: Path) -> None:
+    repo = acme(tmp_path)
+    head = repo / ".git" / "HEAD"
+    head.rename(repo / ".git" / "HEAD.real")
+    head.symlink_to("HEAD.real")
+    bad_link(read(tmp_path), "HEAD")
+
+
+def test_symlinked_packed_refs_is_one_error(tmp_path: Path) -> None:
+    repo = acme(tmp_path)
+    git(repo, "pack-refs", "--all")
+    packed = repo / ".git" / "packed-refs"
+    packed.rename(repo / ".git" / "packed-refs.real")
+    packed.symlink_to("packed-refs.real")
+    bad_link(read(tmp_path), "packed-refs")
+
+
+def test_symlink_deep_under_objects_is_one_error(tmp_path: Path) -> None:
+    repo = acme(tmp_path)
+    deep = repo / ".git" / "objects" / "ab" / "cd"
+    deep.mkdir(parents=True)
+    (deep / "x").symlink_to(repo / ".git" / "HEAD")
+    bad_link(read(tmp_path), "objects/ab/cd/x")
+
+
+def test_symlink_in_the_commondir_is_one_error(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    git(repo, "worktree", "add", "-q", str(archive / "side"))
+    (repo / ".git" / "shallow").symlink_to(repo / ".git" / "HEAD")
+    res = read(archive, "side")
+    bad_link(res, "shallow")
+
+
+def side_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """Return the archive and the git dir of its worktree `side` of `acme`."""
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    git(repo, "worktree", "add", "-q", str(archive / "side"))
+    return archive, repo / ".git" / "worktrees" / "side"
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("../.. \n", "white space at the start or the end"),
+        (" ../..\n", "white space at the start or the end"),
+        ("../.. \n", "white space at the start or the end"),
+        ("../ ..\n", "white space that is not ASCII"),
+        ("../..\n../..\n", "second line or a control character"),
+        ("../..\t\n", "second line or a control character"),
+        ("\n", "is empty"),
+    ],
+)
+def test_odd_commondir_file_is_one_error(
+    tmp_path: Path, text: str, reason: str
+) -> None:
+    archive, gitdir = side_worktree(tmp_path)
+    (gitdir / "commondir").write_text(text, encoding="utf-8", newline="")
+    res = read(archive, "side")
+    assert res.items == []
+    assert len(res.errors) == 1
+    assert "The commondir file" in res.errors[0][1]
+    assert reason in res.errors[0][1]
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n", ""])
+def test_commondir_with_trailing_newline_is_read(tmp_path: Path, end: str) -> None:
+    archive, gitdir = side_worktree(tmp_path)
+    (gitdir / "commondir").write_text(f"../..{end}", encoding="utf-8", newline="")
+    res = read(archive, "side")
+    assert res.errors == []
+    assert len(res.items) == 3
+
+
+def alternates(tmp_path: Path, text: str) -> ReadResult:
+    """Read an archive whose repo `other` has the alternates `text`.
+
+    `{objects}` in `text` is the objects folder of the repo `acme`.
+    """
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    other = init(archive / "other")
+    info = other / ".git" / "objects" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    line = text.replace("{objects}", str(repo / ".git" / "objects"))
+    (info / "alternates").write_text(line, encoding="utf-8", newline="")
+    # `other` has no objects of its own: its branch names a commit of `acme`.
+    head = git(repo, "rev-parse", "HEAD")
+    (other / ".git" / "refs" / "heads" / "main").write_text(head, encoding="utf-8")
+    return read(archive, "other")
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("{objects} \n", "white space at the start or the end"),
+        (" {objects}\n", "white space at the start or the end"),
+        ("{objects}\r\n", "control character"),
+        ("{objects}\n\n", "empty line"),
+        ("\n{objects}\n", "empty line"),
+        ('"{objects}"\n', "quote"),
+    ],
+)
+def test_odd_alternates_line_is_one_error(
+    tmp_path: Path, text: str, reason: str
+) -> None:
+    res = alternates(tmp_path, text)
+    assert res.items == []
+    assert len(res.errors) == 1
+    assert "An alternates file" in res.errors[0][1]
+    assert reason in res.errors[0][1]
+
+
+@pytest.mark.parametrize("end", ["\n", ""])
+def test_alternates_with_one_trailing_newline_is_read(tmp_path: Path, end: str) -> None:
+    res = alternates(tmp_path, "{objects}" + end)
+    assert res.errors == []
+    assert len(res.items) == 3
 
 
 def fake_git(tmp_path: Path, version: str) -> tuple[Path, Path]:

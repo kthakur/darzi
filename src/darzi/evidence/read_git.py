@@ -179,33 +179,62 @@ def _small_text(root: Path, path: Path, what: str) -> str:
         raise _Refused(f"{what} is not UTF-8 text. The reader refuses it") from exc
 
 
+def _exact_path(text: str, what: str) -> str:
+    """Return the path `text` exactly, or raise _Refused.
+
+    The text loses only its trailing newlines and carriage returns. What is
+    left must not be empty, must not start or end with white space, and must
+    have no control character (a newline or a carriage return too) and no
+    white space that is not ASCII.
+    """
+    path = text.rstrip("\r\n")
+    if not path:
+        raise _Refused(f"{what} is empty. The reader refuses it")
+    if _control(path):
+        raise _Refused(f"{what} has a second line or a control character")
+    if path != path.strip():
+        raise _Refused(f"{what} has white space at the start or the end")
+    if any(c.isspace() and not c.isascii() for c in path):
+        raise _Refused(f"{what} has white space that is not ASCII")
+    return path
+
+
 def _gitdir_of_file(root: Path, repo: Path, dot: Path) -> Path:
     """Return the git dir that the `.git` file `dot` names.
 
-    The whole file must be one `gitdir: <path>` line: only trailing white
-    space is stripped, and the path has no control character.
+    The whole file must be `gitdir: <path>`, with the path as `_exact_path`
+    requires it.
     """
-    text = _small_text(root, dot, "The .git file").rstrip()
+    text = _small_text(root, dot, "The .git file")
     if not text.startswith(_GITDIR):
         raise _Refused("The .git file does not start with 'gitdir: '")
-    rest = text[len(_GITDIR) :]
-    if _control(rest):
-        raise _Refused(
-            "The gitdir in the .git file has a second line or a control character"
-        )
+    rest = _exact_path(text[len(_GITDIR) :], "The gitdir in the .git file")
     return _inside(root, repo / rest, "The gitdir of the .git file")
 
 
-def _one_path(root: Path, path: Path, what: str) -> str:
-    """Return the path in the small file `path`, with no control character."""
-    text = _small_text(root, path, what).rstrip()
-    if not text or _control(text):
-        raise _Refused(f"{what} is not one path with no control character")
-    return text
+def _check_links(root: Path, top: Path) -> None:
+    """Refuse the first link (to a file or a folder) under the folder `top`."""
+    failed: list[OSError] = []
+    for here, dirs, files in os.walk(top, followlinks=False, onerror=failed.append):
+        dirs.sort()
+        for name in sorted([*dirs, *files]):
+            path = Path(here) / name
+            if path.is_symlink():
+                where = path.relative_to(top).as_posix()
+                raise _Refused(
+                    f"The git dir has a link: {where}. The reader refuses it"
+                )
+    if failed:
+        raise _Refused(f"A folder of the git dir cannot be read: {failed[0].strerror}")
 
 
 def _check_alternates(root: Path, objects: Path) -> None:
-    """Refuse alternates, also of alternates, that are outside `root`."""
+    """Refuse alternates, also of alternates, that are outside `root`.
+
+    Each line is used exactly: no line is stripped. One empty line at the end
+    of the file is allowed. An alternate folder may have no link in it.
+    """
+    what = "An alternates file"
     todo = [(objects, 0)]
     seen: set[Path] = set()
     while todo:
@@ -218,13 +247,24 @@ def _check_alternates(root: Path, objects: Path) -> None:
             continue
         if depth >= _ALTERNATES_DEPTH:
             raise _Refused("The alternates chain is too deep. The reader refuses it")
-        for line in _small_text(root, alternates, "An alternates file").splitlines():
-            entry = line.strip()
-            if not entry or entry.startswith("#"):
+        lines = _small_text(root, alternates, what).split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        for line in lines:
+            if not line:
+                raise _Refused(f"{what} has an empty line. The reader refuses it")
+            if _control(line):
+                raise _Refused(f"{what} has a line with a control character")
+            if line != line.strip():
+                raise _Refused(f"{what} has white space at the start or the end")
+            if line.startswith('"'):
+                raise _Refused(f"{what} has a line that starts with a quote")
+            if line.startswith("#"):
                 continue
-            if entry.startswith('"') or _control(entry):
-                raise _Refused("An alternates file has a quoted or odd line")
-            todo.append((_inside(root, here / entry, "An alternate"), depth + 1))
+            alternate = _inside(root, here / line, "An alternate")
+            if is_dir(alternate):
+                _check_links(root, alternate)
+            todo.append((alternate, depth + 1))
 
 
 def _check_config(root: Path, config: Path) -> None:
@@ -254,9 +294,10 @@ def _git_dir(root: Path, repo: Path) -> Path:
     """Return the checked git dir of `repo`, or raise _Refused.
 
     `root` is the source folder with its links resolved. The reader refuses a
-    `.git` that is missing or a link; a git dir, common dir, `objects`,
-    `refs`, alternate or config outside `root`; and a config that makes a
-    partial clone, has a promisor remote or has an include.
+    `.git` that is missing or a link; a git dir, common dir, alternate or
+    config outside `root`; any link in the git dir, the common dir or an
+    alternate; and a config that makes a partial clone, has a promisor remote
+    or has an include.
     """
     dot = repo / ".git"
     if dot.is_symlink():
@@ -269,16 +310,18 @@ def _git_dir(root: Path, repo: Path) -> Path:
         gitdir = _gitdir_of_file(root, repo, dot)
     if not is_dir(gitdir):
         raise _Refused("The gitdir of the .git file is not a folder")
+    _check_links(root, gitdir)
     dirs = [gitdir]
     commondir = gitdir / "commondir"
-    if exists(commondir) or commondir.is_symlink():
-        text = _one_path(root, commondir, "The commondir file")
-        dirs.append(_inside(root, gitdir / text, "The commondir"))
+    if exists(commondir):
+        what = "The commondir file"
+        text = _exact_path(_small_text(root, commondir, what), what)
+        common = _inside(root, gitdir / text, "The commondir")
+        if not is_dir(common):
+            raise _Refused("The commondir is not a folder")
+        _check_links(root, common)
+        dirs.append(common)
     for d in dirs:
-        for part in ("objects", "refs"):
-            path = d / part
-            if exists(path) or path.is_symlink():
-                _inside(root, path, f"The {part} folder")
         _check_alternates(root, d / "objects")
         for name in ("config", "config.worktree"):
             _check_config(root, d / name)
