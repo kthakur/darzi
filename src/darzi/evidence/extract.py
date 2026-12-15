@@ -399,12 +399,14 @@ def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
 def _text(data: bytes, limit: int) -> tuple[str, str]:
     """Return up to `limit` characters of the UTF-8 text `data`, and the note.
 
-    `head` holds more than `limit` characters when `data` is longer than it,
-    so a cut always shows as more than `limit` decoded characters.
+    The text is cut when bytes after `head` were not decoded (a BOM and
+    `limit` 4-byte characters fill `head` exactly), or when `head` decodes
+    to more than `limit` characters.
     """
     head = data[: limit * 4 + 3]
     text = head.decode("utf-8-sig", errors="replace")
-    return text[:limit], (TOO_LONG_NOTE if len(text) > limit else "")
+    cut = len(data) > len(head) or len(text) > limit
+    return text[:limit], (TOO_LONG_NOTE if cut else "")
 
 
 def extract_data(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str], str]:

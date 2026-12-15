@@ -394,6 +394,22 @@ def test_early_stop_one_character_short_is_held(
     assert items["work/fit.xlsx"].status == "indexed"
 
 
+def test_bom_and_wide_characters_cut_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A BOM and `limit` 4-byte characters fill the bytes that are decoded
+    # exactly, so the hold word after them is never decoded.
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    wide = b"\xef\xbb\xbf" + "\U0001f600".encode() * 100
+    put(tmp_path, "work/wide.txt", wide + b" salary")
+    put(tmp_path, "work/fit.txt", wide)
+    items = by_ref(read(tmp_path, rules=(PAY,)))
+    cut = items["work/wide.txt"]
+    assert (cut.status, cut.rule, cut.text) == ("held", "text-too-long", "")
+    assert "decide to release" in cut.error
+    assert items["work/fit.txt"].status == "indexed"
+
+
 def test_pdf_page_limit_stop_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
