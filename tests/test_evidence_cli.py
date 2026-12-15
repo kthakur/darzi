@@ -288,6 +288,10 @@ def test_decide_accepts_the_text_too_long_rule(root: Path) -> None:
     assert run(root, "decide", "mail-test", "text-too-long", "read") == 0
 
 
+def test_decide_accepts_the_unreadable_text_rule(root: Path) -> None:
+    assert run(root, "decide", "mail-test", "unreadable-text", "read") == 0
+
+
 def git_root(tmp_path: Path) -> Path:
     """Return a data root with one git source of two repos."""
     data = tmp_path / "groot"

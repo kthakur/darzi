@@ -33,7 +33,7 @@ from darzi.evidence.read_mail import read_mail
 from darzi.evidence.rules import (
     ACTIONS,
     ALL_REFS,
-    TEXT_TOO_LONG,
+    BUILT_IN_RULES,
     Action,
     Decision,
     add_decision,
@@ -215,7 +215,7 @@ def _recheck(
     through `apply` again: with no decision it becomes `held` with no text,
     and a `drop` removes it. The second value counts the removed rows.
     """
-    by_name = {h.rule: h for h in (*holds, TEXT_TOO_LONG)}
+    by_name = {h.rule: h for h in (*holds, *BUILT_IN_RULES)}
     kept: list[Item] = []
     dropped = 0
     for row in rows:
@@ -358,7 +358,7 @@ def _decide(
 ) -> int:
     root, config = _setup(repo_arg)
     _source(config, source_id)
-    rules = [h.rule for h in config.holds] + [TEXT_TOO_LONG.rule]
+    rules = [h.rule for h in config.holds] + [r.rule for r in BUILT_IN_RULES]
     if rule not in rules:
         raise InputError(
             f"The rule {rule} is not an [[evidence.hold]] rule in facts.toml. "

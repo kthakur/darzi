@@ -18,17 +18,25 @@ from pathlib import Path
 from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.extract import (
+    UNREADABLE_NOTES,
     ExtractError,
     can_extract,
     extract_data,
     read_bytes,
 )
-from darzi.evidence.rules import TEXT_TOO_LONG, Decision, apply, match_rule
+from darzi.evidence.rules import (
+    TEXT_TOO_LONG,
+    UNREADABLE_TEXT,
+    Decision,
+    apply,
+    match_rule,
+)
 from darzi.paths import is_dir
 
 # The hold rules check at most this many characters of a file. A file whose
 # extraction stopped early (more text, or a PDF page limit) and that no rule
-# matches is held with the rule `text-too-long`.
+# matches is held with the rule `text-too-long`. A file whose text does not
+# decode cleanly and that no rule matches is held with `unreadable-text`.
 HOLD_TEXT_LIMIT = 16_000_000
 
 FIX_FILE = "Fix or remove the file."
@@ -181,10 +189,11 @@ class _Reader:
         )
         rule = match_rule(self.rules, {**fields, "body": text})
         if rule is None and stop:
-            # Fail closed: no rule matched, but the extraction stopped early,
-            # so the rules did not see all of the text. A rule that matched
-            # wins, so its decisions apply.
-            self.keep(dataclasses.replace(item, error=stop), TEXT_TOO_LONG)
+            # Fail closed: no rule matched, but the extraction stopped early
+            # or could not decode the text, so the rules did not see all of
+            # the text. A rule that matched wins, so its decisions apply.
+            held = UNREADABLE_TEXT if stop in UNREADABLE_NOTES else TEXT_TOO_LONG
+            self.keep(dataclasses.replace(item, error=stop), held)
             return
         self.keep(item, rule)
 

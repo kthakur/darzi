@@ -32,6 +32,11 @@ _DECISION_KEYS = ("source", "rule", "ref", "action")
 # The built-in rule of a file whose text is too long for the hold rules to
 # check: the reader holds it, and the owner decides as for any rule.
 TEXT_TOO_LONG = HoldRule("text-too-long", (), (), False)
+# The built-in rule of a file whose text does not decode cleanly (a wrong
+# encoding, or a NUL character): the hold rules cannot check it, so the
+# reader holds it with no text, and the owner decides as for any rule.
+UNREADABLE_TEXT = HoldRule("unreadable-text", (), (), False)
+BUILT_IN_RULES = (TEXT_TOO_LONG, UNREADABLE_TEXT)
 
 
 @dataclass(frozen=True, order=True)

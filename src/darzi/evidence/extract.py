@@ -8,6 +8,7 @@ no external entity is read), and returns at most `limit` characters of text.
 It runs no program and makes no network call.
 """
 
+import codecs
 import contextlib
 import io
 import logging
@@ -45,6 +46,27 @@ PDF_PAGES_NOTE = (
 PDF_EMPTY_NOTE = (
     "PDF reading stopped after too many empty pages in a row; the hold rules "
     "did not check the rest; decide to release"
+)
+# The notes of text that the hold rules cannot check. The file-tree reader
+# holds a file with one of them (when no hold rule matches) with the rule
+# `unreadable-text`, and keeps no text of it.
+DECODE_NOTE = (
+    "text does not decode as UTF-8, or as UTF-16 or UTF-32 with a byte-order "
+    "mark, so the hold rules cannot check it; save it as UTF-8 or decide to "
+    "release"
+)
+NUL_NOTE = (
+    "text has a NUL character (a wrong encoding, or not a text file), so the "
+    "hold rules cannot check it; save it as UTF-8 or decide to release"
+)
+UNREADABLE_NOTES = (DECODE_NOTE, NUL_NOTE)
+
+_BOMS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF32_LE, "utf-32-le"),
+    (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
 )
 
 # The pypdf settings that bound bytes. Each one gets at most MAX_UNZIPPED_BYTES.
@@ -396,16 +418,38 @@ def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
     return text, meta, stop
 
 
-def _text(data: bytes, limit: int) -> tuple[str, str]:
-    """Return up to `limit` characters of the UTF-8 text `data`, and the note.
+def _encoding(data: bytes) -> tuple[str, int]:
+    """Return the encoding of the text `data` and the length of its BOM.
 
-    The text is cut when bytes after `head` were not decoded (a BOM and
-    `limit` 4-byte characters fill `head` exactly), or when `head` decodes
-    to more than `limit` characters.
+    The byte-order mark gives UTF-8, UTF-16 or UTF-32 (little or big
+    endian). With no BOM, the text is UTF-8. The UTF-32 LE mark starts with
+    the UTF-16 LE mark, so it is checked first.
     """
-    head = data[: limit * 4 + 3]
-    text = head.decode("utf-8-sig", errors="replace")
-    cut = len(data) > len(head) or len(text) > limit
+    for bom, encoding in _BOMS:
+        if data.startswith(bom):
+            return encoding, len(bom)
+    return "utf-8", 0
+
+
+def _text(data: bytes, limit: int) -> tuple[str, str]:
+    """Return up to `limit` characters of the text `data`, and the note.
+
+    Each character of UTF-8, UTF-16 and UTF-32 has at most 4 bytes, so the
+    first `limit * 4` bytes after the BOM (`head`) hold at least `limit`
+    characters when the file is longer. The text is cut when bytes after
+    `head` were not decoded, or when `head` decodes to more than `limit`
+    characters. A cut can fall inside a character: those last bytes are not
+    a decode error. Text that does not decode gives no text and DECODE_NOTE.
+    """
+    encoding, start = _encoding(data)
+    head = data[start : start + limit * 4]
+    more = len(data) > start + len(head)
+    decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+    try:
+        text = decoder.decode(head, final=not more)
+    except UnicodeDecodeError:
+        return "", DECODE_NOTE
+    cut = more or len(text) > limit
     return text[:limit], (TOO_LONG_NOTE if cut else "")
 
 
@@ -414,9 +458,19 @@ def extract_data(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str
 
     `name` gives the type. The stop note is "" when the extraction read all
     of the text. Else it says why it stopped early (the text limit, or a PDF
-    page limit), so text that nobody checked is left. Raises ExtractError
-    for a corrupt file or a file over a limit.
+    page limit), so text that nobody checked is left, or why the hold rules
+    cannot check the text (one of UNREADABLE_NOTES; then the text is "").
+    Text with a NUL character, of any type, is such text. Raises
+    ExtractError for a corrupt file or a file over a limit.
     """
+    text, meta, stop = _extract(name, data, limit)
+    if "\x00" in text:
+        return "", meta, NUL_NOTE
+    return text, meta, stop
+
+
+def _extract(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
+    """Return the text, the metadata and the stop note: see `extract_data`."""
     suffix = PurePosixPath(name).suffix.lower()
     try:
         if suffix in TEXT_SUFFIXES:

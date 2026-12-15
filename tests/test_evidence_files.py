@@ -410,6 +410,141 @@ def test_bom_and_wide_characters_cut_is_held(
     assert items["work/fit.txt"].status == "indexed"
 
 
+PAY_TEXT = "Your salary is 9999 at Acme"
+
+
+@pytest.mark.parametrize(
+    "encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-8-sig"]
+)
+def test_text_with_a_bom_decodes(tmp_path: Path, encoding: str) -> None:
+    # Python writes a BOM for "utf-16", "utf-32" and "utf-8-sig". For the
+    # "-le" and "-be" names, the test adds the BOM itself.
+    bom = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff"}.get(encoding, b"")
+    f = put(tmp_path, "note.txt", bom + "Café notes".encode(encoding))
+    assert extract_text(f) == ("Café notes", {})
+
+
+@pytest.mark.parametrize(
+    ("bom", "encoding"),
+    [
+        (b"\xff\xfe", "utf-16-le"),
+        (b"\xfe\xff", "utf-16-be"),
+        (b"\xff\xfe\x00\x00", "utf-32-le"),
+        (b"\x00\x00\xfe\xff", "utf-32-be"),
+    ],
+)
+def test_wide_text_with_a_bom_is_held_by_the_real_rule(
+    tmp_path: Path, bom: bytes, encoding: str
+) -> None:
+    put(tmp_path, "work/note.txt", bom + PAY_TEXT.encode(encoding))
+    put(tmp_path, "work/plain.txt", bom + "Acme notes".encode(encoding))
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    items = by_ref(res)
+    note = items["work/note.txt"]
+    assert (note.status, note.rule, note.text) == ("held", "pay", "")
+    plain = items["work/plain.txt"]
+    assert (plain.status, plain.text) == ("indexed", "Acme notes")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        PAY_TEXT.encode("utf-16-le"),
+        PAY_TEXT.encode("utf-16-be"),
+        b"Your salary \xff\xfe is 9999",
+        b"Acme \xc3 notes",
+        b"Acme\x00notes",
+    ],
+    ids=["utf16-le-no-bom", "utf16-be-no-bom", "bad-utf8", "cut-utf8", "nul"],
+)
+def test_text_that_does_not_decode_is_held_as_unreadable(
+    tmp_path: Path, data: bytes
+) -> None:
+    put(tmp_path, "work/note.txt", data)
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    (item,) = res.items
+    assert (item.status, item.rule, item.text) == ("held", "unreadable-text", "")
+    assert "decide to release" in item.error
+    release = Decision("files-test", "unreadable-text", "*", "read")
+    (released,) = read(tmp_path, (PAY,), (release,)).items
+    assert (released.status, released.rule) == ("indexed", "unreadable-text")
+    assert "\x00" not in released.text and "salary" not in released.text
+
+
+def test_a_real_rule_wins_over_unreadable_text(tmp_path: Path) -> None:
+    put(tmp_path, "work/salary.txt", PAY_TEXT.encode("utf-16-le"))
+    put(tmp_path, "work/hr/note.txt", b"Acme \xff notes")
+    release = Decision("files-test", "unreadable-text", "*", "read")
+    for decisions in ((), (release,)):
+        items = by_ref(read(tmp_path, (PAY, HR), decisions))
+        pay = items["work/salary.txt"]
+        assert (pay.status, pay.rule, pay.text) == ("held", "pay", "")
+        hr = items["work/hr/note.txt"]
+        assert (hr.status, hr.rule, hr.text) == ("held", "hr", "")
+
+
+def test_plain_utf8_is_still_indexed(tmp_path: Path) -> None:
+    put(tmp_path, "work/note.txt", "Café notes at Acme".encode())
+    (item,) = read(tmp_path, rules=(PAY,)).items
+    assert (item.status, item.rule, item.text) == ("indexed", "", "Café notes at Acme")
+
+
+@pytest.mark.parametrize(
+    ("bom", "encoding"),
+    [
+        (b"\xff\xfe", "utf-16-le"),
+        (b"\xfe\xff", "utf-16-be"),
+        (b"\xff\xfe\x00\x00", "utf-32-le"),
+        (b"\x00\x00\xfe\xff", "utf-32-be"),
+    ],
+)
+def test_wide_text_cut_at_the_limit_is_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bom: bytes,
+    encoding: str,
+) -> None:
+    # 100 characters fit; the hold word after them is never decoded. In
+    # UTF-16, the cut of "split.txt" falls inside a surrogate pair: that must
+    # not fail open, and it is not a decode error.
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    smile = "\U0001f600"
+    texts = {
+        "fit": "a" * 100,
+        "fit-wide": smile * 100,
+        "words": "a" * 100 + " salary",
+        "wide": smile * 101 + " salary",
+        "split": "a" + smile * 100 + " salary",
+    }
+    for name, text in texts.items():
+        put(tmp_path, f"work/{name}.txt", bom + text.encode(encoding))
+    items = by_ref(read(tmp_path, rules=(PAY,)))
+    assert items["work/fit.txt"].status == "indexed"
+    assert items["work/fit-wide.txt"].status == "indexed"
+    for name in ("words", "wide", "split"):
+        cut = items[f"work/{name}.txt"]
+        assert (cut.status, cut.rule, cut.text) == ("held", "text-too-long", "")
+        assert "decide to release" in cut.error
+
+
+def test_nul_in_pdf_text_is_held_as_unreadable(tmp_path: Path) -> None:
+    put(tmp_path, "work/nul.pdf", pdf_bytes(["s\x00a\x00l\x00a\x00r\x00y"]))
+    # pypdf gives the NUL bytes of this PDF string as NUL characters.
+    (item,) = read(tmp_path, rules=(PAY,)).items
+    assert (item.status, item.rule, item.text) == ("held", "unreadable-text", "")
+    assert "NUL" in item.error and "decide to release" in item.error
+
+
+@pytest.mark.parametrize("nul", ["&#0;", "\x00"])
+def test_nul_in_xml_text_is_refused(tmp_path: Path, nul: str) -> None:
+    # XML 1.0 has no NUL character: the reader refuses the part as not valid.
+    put(tmp_path, "sheet.xlsx", xlsx([f"Acme{nul}notes"]))
+    with pytest.raises(ExtractError, match="not valid XML"):
+        extract_text(tmp_path / "sheet.xlsx")
+
+
 def test_pdf_page_limit_stop_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

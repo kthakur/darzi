@@ -1024,6 +1024,14 @@ text, and a row that a `drop` decision now covers is removed.
   empty pages in a row is such a stop too: when no rule matches, it is held
   with `text-too-long`, and `error` says why it stopped. A rule that matches
   wins over `text-too-long`. pypdf log messages do not go to the terminal.
+  A `.txt` or `.md` file is UTF-8 (with or without a byte-order mark), or
+  UTF-16 or UTF-32 (little or big endian) with a byte-order mark. Text that
+  does not decode cleanly in that encoding, and the text of any type that has
+  a NUL character, is not checked: when no rule matches (on the name or the
+  folder), the file is held with the built-in rule `unreadable-text`, with no
+  text, and `error` says why and "decide to release". `facts evidence decide`
+  accepts that rule; a `read` decision indexes the file with no text. A rule
+  that matches wins over `unreadable-text`.
 
 ### Commands (E-6)
 
