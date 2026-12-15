@@ -164,17 +164,23 @@ def replace_source(conn: sqlite3.Connection, source: str, items: Iterable[Item])
 
 
 def rows_of_folders(
-    conn: sqlite3.Connection, source: str, folders: Sequence[str]
+    conn: sqlite3.Connection, source: str, folders: Sequence[str] | None
 ) -> list[Item]:
-    """Return the rows of `source` whose `folder` is in `folders`, by ref."""
-    if not folders:
+    """Return the rows of `source` whose `folder` is in `folders`, by ref.
+
+    `folders = None` returns each row of `source`.
+    """
+    if folders is not None and not folders:
         return []
-    marks = ", ".join("?" for _ in folders)
+    where = "source = ?"
+    args = [source]
+    if folders is not None:
+        where += f" AND folder IN ({', '.join('?' for _ in folders)})"
+        args += folders
     try:
         rows = conn.execute(
-            f"SELECT {', '.join(COLUMNS)} FROM items "
-            f"WHERE source = ? AND folder IN ({marks}) ORDER BY ref",
-            [source, *folders],
+            f"SELECT {', '.join(COLUMNS)} FROM items WHERE {where} ORDER BY ref",
+            args,
         ).fetchall()
     except sqlite3.Error as exc:
         raise InputError(

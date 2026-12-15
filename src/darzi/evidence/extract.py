@@ -12,7 +12,6 @@ import io
 import os
 import re
 import stat
-import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
@@ -32,9 +31,6 @@ MAX_ZIP_ENTRIES = 5000
 MAX_UNZIPPED_BYTES = 256 * 1024 * 1024
 MAX_PDF_PAGES = 2000
 MAX_EMPTY_PDF_PAGES = 50
-# The `limit` that gives the full text: the hold rules see all of it. The
-# limits above bound the text.
-FULL_TEXT = sys.maxsize
 
 # The pypdf settings that bound bytes. Each one gets at most MAX_UNZIPPED_BYTES.
 _PDF_BYTE_LIMITS = (

@@ -33,13 +33,17 @@ from darzi.evidence.read_mail import read_mail
 from darzi.evidence.rules import (
     ACTIONS,
     ALL_REFS,
+    TEXT_TOO_LONG,
     Action,
     Decision,
     add_decision,
+    apply,
     load_decisions,
+    match_rule,
 )
 from darzi.evidence.store import open_index, replace_source, rows_of_folders, search
 from darzi.facts.repo import InputError, find_repo
+from darzi.facts.report import JSON_SCHEMA_VERSION
 from darzi.paths import is_file
 from darzi.runs.approve import safe
 
@@ -188,6 +192,42 @@ def _split(items: list[Item], decisions: Sequence[Decision]) -> tuple[list[Item]
     return kept, dropped
 
 
+def _fields(item: Item) -> dict[str, str]:
+    """Return the fields of the stored row `item` for the hold rules.
+
+    A row keeps no copy of all the fields that the reader matched, so this
+    uses the nearest stored ones; where it can, it takes more text, not less.
+    """
+    fields = {"folder": item.folder, "body": item.text, "from": item.people}
+    if item.kind == "file":
+        return {**fields, "name": item.title}
+    if item.kind == "commit":
+        return {**fields, "subject": item.title, "name": item.text}
+    return {**fields, "subject": item.title, "name": item.attachments}
+
+
+def _recheck(
+    rows: Sequence[Item], holds: Sequence[HoldRule], decisions: Sequence[Decision]
+) -> tuple[list[Item], int]:
+    """Return the old `rows` as the current rules and decisions keep them.
+
+    A row that a rule now matches, or whose earlier rule still exists, goes
+    through `apply` again: with no decision it becomes `held` with no text,
+    and a `drop` removes it. The second value counts the removed rows.
+    """
+    by_name = {h.rule: h for h in (*holds, TEXT_TOO_LONG)}
+    kept: list[Item] = []
+    dropped = 0
+    for row in rows:
+        rule = match_rule(holds, _fields(row)) or by_name.get(row.rule)
+        item = apply(row, rule, decisions)
+        if item is None:
+            dropped += 1
+        else:
+            kept.append(item)
+    return kept, dropped
+
+
 def _index(repo_arg: Path | None, source_id: str) -> int:
     """Read one source and replace its rows.
 
@@ -210,16 +250,24 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     errors = len(result.errors)
     for where, reason in result.errors:
         print(safe(f"error {where}: {reason}"), file=sys.stderr)
-    if result.failed:
-        print(f"{src.id}: not indexed. The old rows stay. errors {errors}.")
-        return 1
     kept, dropped = _split(result.items, decisions)
     conn = open_index(config.index)
     try:
-        old = rows_of_folders(conn, src.id, result.skipped)
+        folders = None if result.failed else result.skipped
+        old, old_dropped = _recheck(
+            rows_of_folders(conn, src.id, folders), config.holds, decisions
+        )
         replace_source(conn, src.id, [*kept, *old])
     finally:
         conn.close()
+    if result.failed:
+        print(
+            f"{src.id}: not indexed. The old rows stay, checked again against "
+            f"the hold rules and decisions: dropped {old_dropped}. "
+            f"errors {errors}."
+        )
+        return 1
+    dropped += old_dropped
     counts = {s: sum(1 for i in kept if i.status == s) for s in STATUSES}
     print(
         f"{src.id}: indexed {counts['indexed']}, held {counts['held']}, "
@@ -310,7 +358,7 @@ def _decide(
 ) -> int:
     root, config = _setup(repo_arg)
     _source(config, source_id)
-    rules = [h.rule for h in config.holds]
+    rules = [h.rule for h in config.holds] + [TEXT_TOO_LONG.rule]
     if rule not in rules:
         raise InputError(
             f"The rule {rule} is not an [[evidence.hold]] rule in facts.toml. "
@@ -382,7 +430,12 @@ def _search(args: argparse.Namespace) -> int:
             }
             for i in items
         ]
-        print(json.dumps(rows, indent=2))
+        data = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "command": "evidence search",
+            "items": rows,
+        }
+        print(json.dumps(data, indent=2))
         return 0
     if not items:
         print("No items found.")

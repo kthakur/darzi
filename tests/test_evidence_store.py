@@ -150,6 +150,7 @@ def test_rows_of_folders_returns_the_old_rows(tmp_path: Path) -> None:
     kept = rows_of_folders(conn, "mail-test", ["acme", "other"])
     assert kept == items[:2]
     assert rows_of_folders(conn, "mail-test", []) == []
+    assert rows_of_folders(conn, "mail-test", None) == items
 
 
 def test_index_folder_is_made(tmp_path: Path) -> None:

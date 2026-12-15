@@ -18,14 +18,18 @@ from pathlib import Path
 from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.extract import (
-    FULL_TEXT,
     ExtractError,
     can_extract,
     extract_data,
     read_bytes,
 )
-from darzi.evidence.rules import Decision, apply, match_rule
+from darzi.evidence.rules import TEXT_TOO_LONG, Decision, apply, match_rule
 from darzi.paths import is_dir
+
+# The hold rules check at most this many characters of a file. A file with
+# more text is held with the rule `text-too-long`.
+HOLD_TEXT_LIMIT = 16_000_000
+TOO_LONG_NOTE = "text too long to check hold rules; decide to release"
 
 FIX_FILE = "Fix or remove the file."
 FIX_LINK = "Put the real file or folder there in place of the link."
@@ -163,8 +167,10 @@ class _Reader:
             self.keep(item, match_rule(self.rules, fields))
             return
         try:
-            # The hold rules see the full text; the item keeps text_limit.
-            text, meta = extract_data(name, read_bytes(name, dir_fd=dir_fd), FULL_TEXT)
+            # The hold rules see up to HOLD_TEXT_LIMIT characters; the item
+            # keeps text_limit.
+            data = read_bytes(name, dir_fd=dir_fd)
+            text, meta = extract_data(name, data, HOLD_TEXT_LIMIT)
         except ExtractError as exc:
             self.error(rel, f"The file {rel} {exc}. {FIX_FILE}")
             item = dataclasses.replace(item, error=str(exc))
@@ -173,6 +179,10 @@ class _Reader:
         item = dataclasses.replace(
             item, people=_people(meta), text=text[: self.text_limit]
         )
+        if len(text) >= HOLD_TEXT_LIMIT:
+            # Fail closed: the rules cannot see all of the text.
+            self.keep(dataclasses.replace(item, error=TOO_LONG_NOTE), TEXT_TOO_LONG)
+            return
         self.keep(item, match_rule(self.rules, {**fields, "body": text}))
 
     def walk(self, root: Path) -> None:

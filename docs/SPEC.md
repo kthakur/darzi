@@ -969,14 +969,17 @@ Each reader takes one source, the hold rules, the decisions and `text_limit`,
 and returns a `ReadResult`. Each reader reads only the folders that match
 `include`. A file that the reader cannot read is one error entry, not a stop.
 The text of an item goes into the item only through the decision table above.
-The hold rules see the full text; the item keeps at most `text_limit`
-characters. Under the source folder, a reader follows no link and reads only
+The hold rules see the full text (for files, up to the limit below); the item
+keeps at most `text_limit` characters. Under the source folder, a reader follows no link and reads only
 regular files.
 
 A source that fails as a whole (a wrong `kind`, a missing folder, a git that
 is too old) is one error entry: `facts evidence index` keeps all old rows of
 the source and gives exit code 1. The rows change only where the reader ran:
-a git repo that the reader refuses or cannot read keeps its old rows.
+a git repo that the reader refuses or cannot read keeps its old rows. Each
+kept old row goes through the current hold rules (on its stored fields and
+text) and the current decisions again: a row that a rule now holds loses its
+text, and a row that a `drop` decision now covers is removed.
 
 - **Mail** (`kind = "mail"`): Apple Mail `.emlx` files. `ref` is the
   `Message-ID` (if there is none: the path relative to the source folder).
@@ -1012,7 +1015,10 @@ a git repo that the reader refuses or cannot read keeps its old rows.
   stops after 50 empty pages in a row) and the pypdf limits for each PDF
   stream. No limit bounds the memory for a whole PDF (a known limit). An XML
   part with a DTD is refused. A link or a file that is not a regular file in
-  an included folder is one error entry and no item.
+  an included folder is one error entry and no item. The hold rules check at
+  most 16,000,000 characters of a file; a file with more text is held with
+  the built-in rule `text-too-long` (no text, `error` says "decide to
+  release"), and `facts evidence decide` accepts that rule.
 
 ### Commands (E-6)
 
@@ -1030,7 +1036,9 @@ Run from the data root. Section 6 lists them.
   rule or action. The next `facts evidence index` of that source follows it.
 - `facts evidence search QUERY [--source ID] [--from YYYY-MM] [--to YYYY-MM]
   [--status S] [--limit N] [--json]`: prints date, source, title, people, `ref`
-  and the first 200 characters of text, in date order. `--from` and `--to`
+  and the first 200 characters of text, in date order. With `--json` it
+  prints `{"schema_version": 1, "command": "evidence search", "items": [...]}`.
+  `--from` and `--to`
   match the start of the date (a prefix), both months included. Search text
   that is not valid FTS5 is invalid input (exit code 2).
 - `facts evidence check PAGE.md`: the page check, below.

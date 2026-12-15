@@ -29,6 +29,10 @@ ACTIONS: tuple[Action, ...] = ("read", "metadata", "drop")
 
 _DECISION_KEYS = ("source", "rule", "ref", "action")
 
+# The built-in rule of a file whose text is too long for the hold rules to
+# check: the reader holds it, and the owner decides as for any rule.
+TEXT_TOO_LONG = HoldRule("text-too-long", (), (), False)
+
 
 @dataclass(frozen=True, order=True)
 class Decision:

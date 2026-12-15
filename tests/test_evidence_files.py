@@ -21,6 +21,7 @@ import pytest
 
 from darzi.evidence import Item, ReadResult
 from darzi.evidence import extract as extract_module
+from darzi.evidence import read_files as read_files_module
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.extract import ExtractError, extract_text
 from darzi.evidence.read_files import read_files
@@ -339,6 +340,25 @@ def test_hold_rule_sees_text_after_the_limit(tmp_path: Path) -> None:
     assert res.errors == []
     for item in res.items:
         assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
+def test_text_too_long_to_check_holds_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    put(tmp_path, "work/long.txt", b"a" * 101)
+    put(tmp_path, "work/short.txt", b"a" * 99)
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    items = by_ref(res)
+    long = items["work/long.txt"]
+    assert (long.status, long.rule, long.text) == ("held", "text-too-long", "")
+    assert "decide to release" in long.error
+    assert items["work/short.txt"].status == "indexed"
+    release = Decision("files-test", "text-too-long", "*", "read")
+    released = by_ref(read(tmp_path, (PAY,), (release,), text_limit=10))
+    assert released["work/long.txt"].status == "indexed"
+    assert released["work/long.txt"].text == "a" * 10
 
 
 def test_text_after_a_read_decision_is_cut_for_storage(tmp_path: Path) -> None:

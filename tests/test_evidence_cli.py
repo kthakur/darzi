@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -67,6 +68,25 @@ def add_pay(root: Path, count: int) -> None:
 
 def run(root: Path, *args: str) -> int:
     return main(["evidence", *args, "--repo", str(root)])
+
+
+def found(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    """Return the items of the `search --json` output; check its envelope."""
+    data = json.loads(capsys.readouterr().out)
+    assert data["schema_version"] == 1
+    assert data["command"] == "evidence search"
+    return data["items"]
+
+
+def add_hold(root: Path, rule: str, word: str) -> None:
+    """Add a hold rule on the body to facts.toml of `root`."""
+    toml = root / "facts.toml"
+    text = toml.read_text(encoding="utf-8")
+    toml.write_text(
+        f'{text}\n[[evidence.hold]]\nrule = "{rule}"\n'
+        f'words = ["{word}"]\nfields = ["body"]\n',
+        encoding="utf-8",
+    )
 
 
 def test_index_then_search_end_to_end(
@@ -227,8 +247,45 @@ def test_index_missing_source_folder_keeps_the_old_rows(
     assert "does not exist" in captured.err
     assert "The old rows stay" in captured.out
     assert run(root, "search", "pgwidget", "--json") == 0
-    rows = json.loads(capsys.readouterr().out)
-    assert [r["ref"] for r in rows] == ["m1@example.com"]
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
+
+
+def test_kept_rows_are_checked_against_a_new_hold_rule(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    add_hold(root, "widgets", "pgwidget")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    capsys.readouterr()
+    assert run(root, "search", "pgwidget", "--json") == 0
+    assert found(capsys) == []
+    assert run(root, "search", "Install", "--json") == 0
+    [row] = found(capsys)
+    assert (row["ref"], row["status"], row["text"]) == ("m1@example.com", "held", "")
+
+
+def test_kept_rows_follow_a_new_drop_decision(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    add_pay(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    assert run(root, "decide", "mail-test", "pay", "drop") == 0
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    capsys.readouterr()
+    assert run(root, "held") == 0
+    assert "No held items." in capsys.readouterr().out
+    assert run(root, "search", "Payslip OR Install", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
+
+
+def test_decide_accepts_the_text_too_long_rule(root: Path) -> None:
+    assert run(root, "decide", "mail-test", "text-too-long", "read") == 0
 
 
 def git_root(tmp_path: Path) -> Path:
@@ -268,10 +325,10 @@ def test_index_refused_repo_keeps_its_old_rows(
     assert "include" in captured.err
     assert "acme" in captured.out
     assert run(data, "search", "widget OR typo OR install", "--json") == 0
-    titles = {r["title"] for r in json.loads(capsys.readouterr().out)}
+    titles = {r["title"] for r in found(capsys)}
     assert {"Add the widget", "Fix a typo", "Write the install notes"} <= titles
     assert run(data, "search", "pgwidget", "--json") == 0
-    titles = {r["title"] for r in json.loads(capsys.readouterr().out)}
+    titles = {r["title"] for r in found(capsys)}
     assert titles == {"First pgwidget change", "Second pgwidget change"}
 
 
@@ -294,16 +351,16 @@ def test_search_filters_and_json(
     run(root, "index", "mail-test")
     capsys.readouterr()
     assert run(root, "search", "pgwidget", "--from", "2026-02", "--json") == 0
-    rows = json.loads(capsys.readouterr().out)
+    rows = found(capsys)
     assert [r["ref"] for r in rows] == ["m2@example.com"]
     assert len(rows[0]["text"]) == 200
     assert rows[0]["source"] == "mail-test"
     assert run(root, "search", "pgwidget", "--to", "2026-01", "--json") == 0
-    assert [r["ref"] for r in json.loads(capsys.readouterr().out)] == ["m1@example.com"]
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
     assert run(root, "search", "pgwidget", "--limit", "1", "--json") == 0
-    assert len(json.loads(capsys.readouterr().out)) == 1
+    assert len(found(capsys)) == 1
     assert run(root, "search", "pgwidget", "--status", "held", "--json") == 0
-    assert json.loads(capsys.readouterr().out) == []
+    assert found(capsys) == []
 
 
 def test_search_bad_month_exit_2(
