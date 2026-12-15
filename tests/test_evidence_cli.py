@@ -1,0 +1,324 @@
+"""Tests of the `facts evidence` commands (docs/SPEC.md section 16, E-6).
+
+Each test builds a synthetic data root, a synthetic Apple Mail tree and an
+index file in `tmp_path`, outside every git repo.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from darzi.cli import main
+from tests.test_evidence_mail import emlx, message, put
+
+INBOX = "Acme.mbox/INBOX.mbox"
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    """Return a data root with one mail source and one hold rule."""
+    data = tmp_path / "root"
+    data.mkdir()
+    (data / "master.yaml").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "mail").mkdir()
+    (data / "facts.toml").write_text(
+        "[evidence]\n"
+        f"index = '{tmp_path / 'store' / 'evidence.db'}'\n\n"
+        "[[evidence.source]]\n"
+        'id = "mail-test"\n'
+        'kind = "mail"\n'
+        f"path = '{tmp_path / 'mail'}'\n"
+        f'include = ["{INBOX}"]\n'
+        'owner_addresses = ["test.person@example.com"]\n\n'
+        "[[evidence.hold]]\n"
+        'rule = "pay"\n'
+        'words = ["salary", "payslip"]\n'
+        'fields = ["subject", "body"]\n',
+        encoding="utf-8",
+    )
+    return data
+
+
+def mail_root(root: Path) -> Path:
+    return root.parent / "mail"
+
+
+def add_mail(root: Path, n: int, **fields: str) -> None:
+    raw = message(msgid=f"<m{n}@example.com>", **fields)
+    put(mail_root(root), INBOX, f"{n}.emlx", emlx(raw))
+
+
+def add_pay(root: Path, count: int) -> None:
+    for n in range(1, count + 1):
+        add_mail(
+            root,
+            100 + n,
+            subject=f"Payslip month {n}",
+            date=f"Thu, {n:02d} Jan 2026 10:00:00 +0000",
+            body="Your salary statement.",
+        )
+
+
+def run(root: Path, *args: str) -> int:
+    return main(["evidence", *args, "--repo", str(root)])
+
+
+def test_index_then_search_end_to_end(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert "indexed 1, held 0, metadata 0, dropped 0, errors 0" in out
+    assert run(root, "search", "pgwidget") == 0
+    out = capsys.readouterr().out
+    assert "2026-01-15" in out
+    assert "mail-test" in out
+    assert "Install flow" in out
+    assert "team@example.com" in out
+    assert "m1@example.com" in out
+    assert "The pgwidget install flow is ready." in out
+
+
+def test_held_groups_with_examples(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    add_pay(root, 3)
+    assert run(root, "index", "mail-test") == 0
+    assert "indexed 1, held 3," in capsys.readouterr().out
+    assert run(root, "held") == 0
+    out = capsys.readouterr().out
+    assert "mail-test" in out
+    assert "pay  3" in out
+    assert "2026-01-01" in out
+    assert "2026-01-03" in out
+    for n in (1, 2, 3):
+        assert f"Payslip month {n}" in out
+    assert "Install flow" not in out
+
+
+def test_held_shows_at_most_five_examples(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pay(root, 7)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "held", "--source", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert "pay  7" in out
+    assert out.count("Payslip month") == 5
+
+
+def test_held_with_no_held_rows(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    add_mail(root, 1)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "held") == 0
+    assert "No held items." in capsys.readouterr().out
+
+
+def test_decide_then_reindex_reads_text(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pay(root, 1)
+    run(root, "index", "mail-test")
+    assert "held 1," in capsys.readouterr().out
+    assert run(root, "search", "salary") == 0
+    assert "Payslip" not in capsys.readouterr().out
+    assert run(root, "decide", "mail-test", "pay", "read") == 0
+    decisions = yaml.safe_load((root / "evidence-decisions.yaml").read_text())
+    assert decisions == [
+        {"action": "read", "ref": "*", "rule": "pay", "source": "mail-test"}
+    ]
+    assert run(root, "index", "mail-test") == 0
+    assert "indexed 1, held 0," in capsys.readouterr().out
+    assert run(root, "search", "salary") == 0
+    out = capsys.readouterr().out
+    assert "Payslip month 1" in out
+    assert "Your salary statement." in out
+
+
+def test_decide_replaces_a_decision_with_the_same_key(root: Path) -> None:
+    assert run(root, "decide", "mail-test", "pay", "read", "--ref", "m1") == 0
+    assert run(root, "decide", "mail-test", "pay", "drop", "--ref", "m1") == 0
+    decisions = yaml.safe_load((root / "evidence-decisions.yaml").read_text())
+    assert decisions == [
+        {"action": "drop", "ref": "m1", "rule": "pay", "source": "mail-test"}
+    ]
+
+
+def test_decide_metadata_and_drop_counts(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    add_pay(root, 3)
+    run(root, "decide", "mail-test", "pay", "drop")
+    run(root, "decide", "mail-test", "pay", "metadata", "--ref", "m102@example.com")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert "indexed 1, held 0, metadata 1, dropped 2, errors 0" in out
+
+
+def test_decide_unknown_rule_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "decide", "mail-test", "nope", "read") == 2
+    assert "rule nope" in capsys.readouterr().err
+    assert not (root / "evidence-decisions.yaml").exists()
+
+
+def test_decide_unknown_source_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "decide", "nope", "pay", "read") == 2
+    assert "source nope" in capsys.readouterr().err
+
+
+def test_decide_unknown_action_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "decide", "mail-test", "pay", "keep") == 2
+    assert "read, metadata or drop" in capsys.readouterr().err
+
+
+def test_index_unknown_source_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "index", "nope") == 2
+    assert "source nope" in capsys.readouterr().err
+
+
+def test_index_counts_each_error_once_and_exits_1(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    put(mail_root(root), INBOX, "9.emlx", b"not a mail file")
+    assert run(root, "index", "mail-test") == 1
+    captured = capsys.readouterr()
+    assert "indexed 1, held 0, metadata 0, dropped 0, errors 1" in captured.out
+    assert "9.emlx" in captured.err
+
+
+def test_index_inside_git_repo_exit_2(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "store" / ".git").mkdir(parents=True)
+    assert run(root, "index", "mail-test") == 2
+    assert "outside every git repo" in capsys.readouterr().err
+
+
+def test_search_filters_and_json(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1, date="Thu, 15 Jan 2026 10:00:00 +0000")
+    add_mail(root, 2, date="Sun, 15 Mar 2026 10:00:00 +0000", body="pgwidget " * 60)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "search", "pgwidget", "--from", "2026-02", "--json") == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["ref"] for r in rows] == ["m2@example.com"]
+    assert len(rows[0]["text"]) == 200
+    assert rows[0]["source"] == "mail-test"
+    assert run(root, "search", "pgwidget", "--to", "2026-01", "--json") == 0
+    assert [r["ref"] for r in json.loads(capsys.readouterr().out)] == ["m1@example.com"]
+    assert run(root, "search", "pgwidget", "--limit", "1", "--json") == 0
+    assert len(json.loads(capsys.readouterr().out)) == 1
+    assert run(root, "search", "pgwidget", "--status", "held", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_search_bad_month_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "search", "pgwidget", "--from", "Jan 2026") == 2
+    assert "YYYY-MM" in capsys.readouterr().err
+
+
+def test_search_bad_query_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "search", '"open') == 2
+    assert "not valid" in capsys.readouterr().err
+
+
+def test_search_without_index_exit_2_and_makes_no_file(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(root, "search", "pgwidget") == 2
+    assert "facts evidence index" in capsys.readouterr().err
+    assert not (tmp_path / "store" / "evidence.db").exists()
+
+
+def test_search_shows_no_control_characters(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1, body="pgwidget \x1b[31mred\x1b[0m done")
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "search", "pgwidget") == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "?[31mred" in out
+
+
+def test_check_command(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    good = tmp_path / "good.md"
+    good.write_text("## What I did\n\nI drew it. [e:mail-test:m1@example.com]\n")
+    assert run(root, "check", str(good)) == 0
+    assert "0 errors" in capsys.readouterr().out
+    bad = tmp_path / "bad.md"
+    bad.write_text("## What I did\n\nI met Acme.\n")
+    assert run(root, "check", str(bad)) == 1
+    out = capsys.readouterr().out
+    assert "sentence has no evidence tag: 'I met Acme.'" in out
+    assert f"{bad}:3" in out
+    assert "1 errors" in out
+
+
+def test_check_missing_page_exit_2(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    run(root, "index", "mail-test")
+    assert run(root, "check", str(tmp_path / "absent.md")) == 2
+    assert "cannot be read" in capsys.readouterr().err
+
+
+def test_runs_from_the_data_root(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    monkeypatch.chdir(root)
+    assert main(["evidence", "index", "mail-test"]) == 0
+    assert "indexed 1," in capsys.readouterr().out
+
+
+def test_help_lists_five_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stop:
+        main(["evidence", "--help"])
+    assert stop.value.code == 0
+    out = capsys.readouterr().out
+    for name in ("index", "held", "decide", "search", "check"):
+        assert name in out
+
+
+def test_evidence_without_subcommand_exit_2(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as stop:
+        main(["evidence"])
+    assert stop.value.code == 2

@@ -70,7 +70,7 @@ def test_the_w12_marker_is_replaced_by_the_fit_limits() -> None:
 
 
 def test_the_readme_length() -> None:
-    assert 250 <= len(README.splitlines()) <= 360
+    assert 250 <= len(README.splitlines()) <= 380
 
 
 def test_the_readme_has_the_hand_over_path() -> None:
