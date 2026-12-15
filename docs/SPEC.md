@@ -1016,8 +1016,8 @@ text, and a row that a `drop` decision now covers is removed.
   stream. No limit bounds the memory for a whole PDF (a known limit). An XML
   part with a DTD is refused. A link or a file that is not a regular file in
   an included folder is one error entry and no item. The hold rules check at
-  most 16,000,000 characters of a file; a file with more text is held with
-  the built-in rule `text-too-long` (no text, `error` says "decide to
+  most 16,000,000 characters of a file; a file with more text that no rule
+  matches is held with the built-in rule `text-too-long` (no text, `error` says "decide to
   release"), and `facts evidence decide` accepts that rule.
 
 ### Commands (E-6)

@@ -361,6 +361,17 @@ def test_text_too_long_to_check_holds_the_file(
     assert released["work/long.txt"].text == "a" * 10
 
 
+def test_a_real_rule_wins_over_text_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    put(tmp_path, "work/long.txt", b"salary " + b"a" * 200)
+    release = Decision("files-test", "text-too-long", "*", "read")
+    for decisions in ((), (release,)):
+        (item,) = read(tmp_path, (PAY,), decisions).items
+        assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
 def test_text_after_a_read_decision_is_cut_for_storage(tmp_path: Path) -> None:
     put(tmp_path, "work/long.txt", b"plain words " * 3000 + b"salary")
     read_all = Decision("files-test", "pay", "*", "read")

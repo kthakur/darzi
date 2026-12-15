@@ -179,11 +179,13 @@ class _Reader:
         item = dataclasses.replace(
             item, people=_people(meta), text=text[: self.text_limit]
         )
-        if len(text) >= HOLD_TEXT_LIMIT:
-            # Fail closed: the rules cannot see all of the text.
+        rule = match_rule(self.rules, {**fields, "body": text})
+        if rule is None and len(text) >= HOLD_TEXT_LIMIT:
+            # Fail closed: no rule matched, but the rules did not see all of
+            # the text. A rule that matched wins, so its decisions apply.
             self.keep(dataclasses.replace(item, error=TOO_LONG_NOTE), TEXT_TOO_LONG)
             return
-        self.keep(item, match_rule(self.rules, {**fields, "body": text}))
+        self.keep(item, rule)
 
     def walk(self, root: Path) -> None:
         """Walk `root` in a stable order. No link is followed."""
