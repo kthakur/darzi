@@ -16,11 +16,13 @@ import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 from xml.parsers import expat
 
 import docx
 import pypdf
 from docx.table import Table
+from pypdf.errors import LimitReachedError
 
 from darzi.evidence.config import DEFAULT_TEXT_LIMIT
 
@@ -28,6 +30,22 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_ZIP_ENTRIES = 5000
 MAX_UNZIPPED_BYTES = 256 * 1024 * 1024
 MAX_PDF_PAGES = 2000
+MAX_EMPTY_PDF_PAGES = 50
+
+# The pypdf settings that bound bytes. Each one gets at most MAX_UNZIPPED_BYTES.
+_PDF_BYTE_LIMITS = (
+    "maximum_declared_stream_length",
+    "array_based_stream_maximum_output_length",
+    "jbig2_maximum_output_length",
+    "lzw_maximum_output_length",
+    "run_length_maximum_output_length",
+    "zlib_maximum_output_length",
+    "brotli_maximum_output_length",
+    "image_maximum_buffer_size",
+    "stream_decoding_work_maximum_length",
+    "xmp_maximum_input_length",
+    "xfa_decoding_work_maximum_length",
+)
 
 TEXT_SUFFIXES = (".txt", ".md")
 ZIP_SUFFIXES = (".docx", ".pptx", ".xlsx")
@@ -248,16 +266,54 @@ def _iso(when: datetime | None) -> str:
     return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _pdf_limits() -> dict[str, Any]:
+    """Return the pypdf settings for one PDF: no limit above MAX_UNZIPPED_BYTES.
+
+    pypdf checks each limit for each stream. A pypdf default that is lower
+    stays. pypdf may not run the external `jbig2dec` program.
+    """
+    cap = max(1, MAX_UNZIPPED_BYTES)
+    default = pypdf.Configuration()
+    limits: dict[str, Any] = {
+        name: min(cap, getattr(default, name)) for name in _PDF_BYTE_LIMITS
+    }
+    limits["jbig2dec_binary"] = None
+    return limits
+
+
 def _pdf(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
-    """Return the text of up to MAX_PDF_PAGES pages, and the metadata."""
+    """Return the text and the metadata of a PDF, within the pypdf limits.
+
+    The limits apply only for this call; pypdf restores its settings after.
+    A PDF over a limit raises ExtractError.
+    """
+    try:
+        with pypdf.apply_configuration(**_pdf_limits()):
+            return _pdf_read(data, limit)
+    except LimitReachedError as exc:
+        raise ExtractError(
+            "is over a size limit of the reader for PDF streams. The reader refuses it"
+        ) from exc
+
+
+def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
+    """Return the text of the pages, and the metadata.
+
+    The reader reads up to MAX_PDF_PAGES pages. It stops after
+    MAX_EMPTY_PDF_PAGES pages in a row with no text (a scan, for example)
+    and keeps the text it has.
+    """
     reader = pypdf.PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         raise ExtractError("is an encrypted PDF. The reader cannot read it")
     out = _Text(limit)
+    empty = 0
     for number, page in enumerate(reader.pages):
-        if out.full or number >= MAX_PDF_PAGES:
+        if out.full or number >= MAX_PDF_PAGES or empty >= MAX_EMPTY_PDF_PAGES:
             break
-        out.add(page.extract_text())
+        text = page.extract_text()
+        empty = 0 if text.strip() else empty + 1
+        out.add(text)
     meta: dict[str, str] = {}
     info = reader.metadata
     if info is not None:

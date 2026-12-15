@@ -11,10 +11,12 @@ from __future__ import annotations
 import io
 import os
 import zipfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 
 import docx
+import pypdf
 import pytest
 
 from darzi.evidence import Item, ReadResult
@@ -434,6 +436,78 @@ def test_xml_with_a_dtd_is_refused(tmp_path: Path, name: str) -> None:
     f = put(tmp_path, name, data)
     with pytest.raises(ExtractError, match="DTD"):
         extract_text(f)
+
+
+def flate_pdf(content: bytes) -> bytes:
+    """Return a one-page PDF whose content stream is `content`, compressed."""
+    packed = zlib.compress(content, 9)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+        f"<< /Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode()
+        + packed
+        + b"\nendstream",
+    ]
+    out = b"%PDF-1.4\n"
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref}\n%%EOF\n"
+    ).encode()
+    return out
+
+
+def test_pdf_flate_stream_is_read(tmp_path: Path) -> None:
+    f = put(tmp_path, "small.pdf", flate_pdf(b"BT /F1 10 Tf 50 760 Td (Acme) Tj ET"))
+    assert "Acme" in extract_text(f)[0]
+
+
+def test_pdf_stream_that_inflates_past_the_limit_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract_module, "MAX_UNZIPPED_BYTES", 100_000)
+    content = b"BT /F1 10 Tf 50 760 Td (Acme) Tj ET\n" + b" " * 2_000_000
+    data = flate_pdf(content)
+    assert len(data) < 10_000
+    put(tmp_path, "work/bomb.pdf", data)
+    put(tmp_path, "work/good.txt", b"fine")
+    res = read(tmp_path)
+    assert [p for p, _ in res.errors] == ["work/bomb.pdf"]
+    assert "limit" in res.errors[0][1]
+    assert by_ref(res)["work/good.txt"].text == "fine"
+
+
+def test_pdf_limits_are_restored_after_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = pypdf.Configuration()
+    monkeypatch.setattr(extract_module, "MAX_UNZIPPED_BYTES", 100_000)
+    f = put(tmp_path, "bomb.pdf", flate_pdf(b" " * 2_000_000))
+    with pytest.raises(ExtractError):
+        extract_text(f)
+    from pypdf._configuration import get_configuration
+
+    assert get_configuration() == before
+
+
+def test_pdf_stops_after_50_empty_pages(tmp_path: Path) -> None:
+    lines = [" "] * 50 + ["Acme late text"]
+    f = put(tmp_path, "scan.pdf", pdf_bytes(lines, lines_per_page=1))
+    text, _ = extract_text(f)
+    assert "Acme late text" not in text
+    lines = [" "] * 49 + ["Acme late text"]
+    f = put(tmp_path, "scan2.pdf", pdf_bytes(lines, lines_per_page=1))
+    assert "Acme late text" in extract_text(f)[0]
 
 
 def test_pdf_reads_no_more_than_max_pages(
