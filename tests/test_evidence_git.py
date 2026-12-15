@@ -179,8 +179,8 @@ def test_repo_with_no_commits_has_no_items(tmp_path: Path) -> None:
 def test_failed_git_log_is_one_error(tmp_path: Path) -> None:
     acme(tmp_path)
     broken = tmp_path / "broken"
-    broken.mkdir()
-    (broken / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+    # An empty .git folder passes the reader's checks; git log fails on it.
+    (broken / ".git").mkdir(parents=True)
     res = read(tmp_path)
     assert len(res.items) == 3
     assert len(res.errors) == 1 and res.errors[0][0] == "broken"
@@ -274,38 +274,58 @@ SAFE_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_ASKPASS": "/bin/false",
+    "SSH_ASKPASS": "/bin/false",
 }
+PROTOCOLS = ("ext", "file", "ssh", "http", "https", "git")
 SAFE_CONFIG = (
     "core.quotePath=false",
     "protocol.allow=never",
+    *(f"protocol.{p}.allow=never" for p in PROTOCOLS),
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "core.sshCommand=false",
+    "core.askPass=",
 )
 
+Calls = list[tuple[list[str], dict[str, str]]]
 
-def test_git_runs_with_the_safe_env_and_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    acme(tmp_path)
-    calls: list[tuple[list[str], dict[str, str]]] = []
+
+def spy_on_git(monkeypatch: pytest.MonkeyPatch) -> Calls:
+    """Record each git call of the reader, then run it."""
+    calls: Calls = []
     real = subprocess.run
 
     def spy(args: list[str], **kw: Any) -> Any:
         calls.append((list(args), dict(kw["env"])))
         return real(args, **kw)
 
-    monkeypatch.setenv("GIT_DIR", "/elsewhere")
     monkeypatch.setattr("darzi.evidence.read_git.subprocess.run", spy)
+    return calls
+
+
+def logs(calls: Calls) -> Calls:
+    return [c for c in calls if "log" in c[0]]
+
+
+def test_git_runs_with_the_safe_env_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = acme(tmp_path)
+    monkeypatch.setenv("GIT_DIR", "/elsewhere")
+    calls = spy_on_git(monkeypatch)
     assert len(read(tmp_path).items) == 3
-    assert len(calls) == 1
-    args, env = calls[0]
+    assert all(env == SAFE_ENV for _, env in calls)
+    assert [a[1:] for a, _ in calls if "--version" in a] == [["--version"]]
+    [(args, _)] = logs(calls)
     assert args[0] == GIT
-    assert env == SAFE_ENV
     pairs = {args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"}
     assert pairs == set(SAFE_CONFIG)
     assert args.index("log") > max(i for i, a in enumerate(args) if a == "-c")
     assert "--no-show-signature" in args
+    assert "-C" not in args
+    assert f"--git-dir={(repo / '.git').resolve()}" in args
+    assert f"--work-tree={repo}" in args
 
 
 def test_repo_fsmonitor_script_does_not_run(tmp_path: Path) -> None:
@@ -385,3 +405,193 @@ def test_gitdir_inside_the_source_is_read(tmp_path: Path) -> None:
     res = read(archive)
     assert res.errors == []
     assert {i.folder for i in res.items} == {"acme", "acme-side"}
+
+
+def partial_clone(tmp_path: Path) -> Path:
+    """Return `<tmp>/archive/acme`: a partial clone of a local `file://` repo."""
+    server = acme(tmp_path / "server")
+    git(server, "config", "uploadpack.allowFilter", "true")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    git(archive, "clone", "-q", "--filter=tree:0", "--no-checkout",
+        f"file://{server}", "acme")  # fmt: skip
+    return archive / "acme"
+
+
+def test_promisor_repo_with_protocol_override_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The remote is an ext:: command that would make a marker file."""
+    repo = partial_clone(tmp_path)
+    marker = tmp_path / "ran"
+    git(repo, "config", "remote.origin.url", f"ext::/usr/bin/touch {marker}")
+    git(repo, "config", "protocol.ext.allow", "always")
+    calls = spy_on_git(monkeypatch)
+    res = read(tmp_path / "archive")
+    assert not marker.exists()
+    assert res.items == []
+    assert len(res.errors) == 1 and res.errors[0][0] == "acme"
+    assert "partial clone" in res.errors[0][1]
+    assert logs(calls) == []
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+    ],
+)
+def test_each_promisor_key_is_refused(tmp_path: Path, key: str, value: str) -> None:
+    repo = acme(tmp_path)
+    git(repo, "config", key, value)
+    res = read(tmp_path)
+    assert res.items == []
+    assert len(res.errors) == 1 and "partial clone" in res.errors[0][1]
+
+
+def test_config_include_is_refused(tmp_path: Path) -> None:
+    repo = acme(tmp_path)
+    git(repo, "config", "include.path", str(tmp_path / "elsewhere.cfg"))
+    res = read(tmp_path)
+    assert res.items == []
+    assert len(res.errors) == 1 and "include" in res.errors[0][1]
+
+
+def test_commondir_outside_the_source_is_one_error(tmp_path: Path) -> None:
+    real = acme(tmp_path / "outside")
+    archive = tmp_path / "archive"
+    acme(archive)
+    git(real, "worktree", "add", "-q", str(archive / "side"))
+    res = read(archive)
+    # The gitdir of `side` is in `outside`; make one whose gitdir is inside.
+    assert sorted(w for w, _ in res.errors) == ["side"]
+    inner = archive / "inner"
+    gitdir = archive / "acme" / ".git" / "worktrees" / "inner"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (gitdir / "commondir").write_text(f"{real / '.git'}\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(f"{inner / '.git'}\n", encoding="utf-8")
+    inner.mkdir()
+    (inner / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    res = read(archive)
+    errors = dict(res.errors)
+    assert "inner" in errors
+    assert "The commondir is outside" in errors["inner"]
+    assert {i.folder for i in res.items} == {"acme"}
+
+
+def test_alternates_outside_the_source_is_one_error(tmp_path: Path) -> None:
+    real = acme(tmp_path / "outside")
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    info = repo / ".git" / "objects" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_text(
+        f"# a comment\n{real / '.git' / 'objects'}\n", encoding="utf-8"
+    )
+    res = read(archive)
+    assert res.items == []
+    assert len(res.errors) == 1 and "outside" in res.errors[0][1]
+
+
+def test_alternates_inside_the_source_is_read(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    other = init(archive / "other")
+    info = other / ".git" / "objects" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_text(f"{repo / '.git' / 'objects'}\n", encoding="utf-8")
+    res = read(archive)
+    assert res.errors == []
+    assert len(res.items) == 3
+
+
+@pytest.mark.parametrize("part", ["objects", "refs"])
+def test_linked_objects_or_refs_outside_is_one_error(tmp_path: Path, part: str) -> None:
+    real = acme(tmp_path / "outside")
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    target = repo / ".git" / part
+    moved = tmp_path / "moved"
+    target.rename(moved)
+    target.symlink_to(real / ".git" / part if part == "refs" else moved)
+    res = read(archive)
+    assert res.items == []
+    assert len(res.errors) == 1 and "outside" in res.errors[0][1]
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("gitdir: {inside}\n../../outside/.git\n", "second line"),
+        ("gitdir: {inside}\rx", "second line"),
+        ("gitdir: {inside}\x07", "control character"),
+        ("gitdir: {inside}\tx", "control character"),
+        ("gitdir:{inside}\n", "does not start with"),
+        (" gitdir: {inside}\n", "does not start with"),
+        ("gitdir: \n", "does not start with"),
+    ],
+)
+def test_odd_gitdir_file_is_one_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, reason: str
+) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    (archive / "odd").mkdir()
+    inside = repo / ".git"
+    (archive / "odd" / ".git").write_text(
+        text.replace("{inside}", str(inside)), encoding="utf-8", newline=""
+    )
+    calls = spy_on_git(monkeypatch)
+    res = read(archive)
+    assert len(res.items) == 3
+    assert [w for w, _ in res.errors] == ["odd"]
+    assert reason in res.errors[0][1]
+    assert len(logs(calls)) == 1
+
+
+def test_gitdir_file_with_trailing_space_is_read(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    (archive / "same").mkdir()
+    (archive / "same" / ".git").write_text(
+        f"gitdir: {repo / '.git'}  \n\n", encoding="utf-8"
+    )
+    res = read(archive)
+    assert res.errors == []
+    assert {i.folder for i in res.items} == {"acme", "same"}
+
+
+def fake_git(tmp_path: Path, version: str) -> tuple[Path, Path]:
+    """Return a fake git that prints `version` and logs its arguments."""
+    calls = tmp_path / "calls.txt"
+    fake = tmp_path / "fake-git"
+    fake.write_text(
+        f'#!/bin/sh\necho "$@" >> "{calls}"\necho "git version {version}"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    return fake, calls
+
+
+@pytest.mark.parametrize("version", ["2.43.9", "1.9.0", "2.4.100", "unknown"])
+def test_old_git_reads_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    acme(tmp_path / "archive")
+    fake, calls = fake_git(tmp_path, version)
+    monkeypatch.setattr("darzi.evidence.read_git.GIT", str(fake))
+    res = read(tmp_path / "archive")
+    assert res.items == []
+    assert len(res.errors) == 1 and "2.44" in res.errors[0][1]
+    assert calls.read_text(encoding="utf-8").splitlines() == ["--version"]
+
+
+def test_git_2_44_is_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    acme(tmp_path / "archive")
+    fake, calls = fake_git(tmp_path, "2.44.0 (Test)")
+    monkeypatch.setattr("darzi.evidence.read_git.GIT", str(fake))
+    read(tmp_path / "archive")
+    assert len(calls.read_text(encoding="utf-8").splitlines()) > 1

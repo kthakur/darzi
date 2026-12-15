@@ -7,6 +7,7 @@ reads.
 
 import fnmatch
 import os
+import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,26 +21,41 @@ from darzi.paths import exists, is_dir
 
 GIT = "/usr/bin/git"
 GIT_TIMEOUT = 300
+MIN_GIT = (2, 44)
 
 # The repos are not ours: their config and state must not make git run a
 # command or reach the network. Git gets only this environment: no variable
-# of the caller. The `-c` settings win over the repo config.
+# of the caller. The `-c` settings win over the repo config. GIT_NO_LAZY_FETCH
+# works from git 2.44, so the reader refuses an older git.
+_PROTOCOLS = ("ext", "file", "ssh", "http", "https", "git")
 _SAFE_ENV = {
     "GIT_NO_LAZY_FETCH": "1",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_ASKPASS": "/bin/false",
+    "SSH_ASKPASS": "/bin/false",
 }
 _SAFE_CONFIG = (
     "core.quotePath=false",
     "protocol.allow=never",
+    *(f"protocol.{p}.allow=never" for p in _PROTOCOLS),
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "core.sshCommand=false",
+    "core.askPass=",
 )
-_GITDIR = "gitdir:"
-_GITFILE_LIMIT = 4096
+# A repo config with one of these keys is refused: a partial clone or a
+# promisor remote can make git fetch, and an include can set either one.
+_REFUSED_KEYS = (
+    r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter)"
+    r"|include\..*|includeif\..*)$"
+)
+_GITDIR = "gitdir: "
+_SMALL_FILE_LIMIT = 65536
+_ALTERNATES_DEPTH = 5
+_VERSION = re.compile(r"git version (\d+)\.(\d+)")
 
 # One record per commit: RS, then the fields with NUL between them, then a
 # NUL. `--name-only` puts the changed file names after the last NUL.
@@ -62,6 +78,10 @@ class _Commit:
 
 class _GitFailed(Exception):
     """`git log` did not run, or exited with a code other than 0."""
+
+
+class _Refused(Exception):
+    """The reader refuses a repo before git reads it."""
 
 
 def _repos(root: Path) -> list[str]:
@@ -89,43 +109,188 @@ def _git_env() -> dict[str, str]:
     return dict(_SAFE_ENV)
 
 
-def _git_dir_problem(root: Path, name: str) -> str | None:
-    """Return why the reader refuses the `.git` of `<root>/<name>`, or None.
-
-    The reader refuses a `.git` that is missing or a link, and a `.git` file
-    whose `gitdir` is outside the source folder `root` after links resolve.
-    """
-    dot = root / name / ".git"
-    if dot.is_symlink():
-        return f"The folder {name} has a .git that is a link. The reader refuses it."
-    if not exists(dot):
-        return f"The folder {name} has no .git. It is not a git repo."
-    if is_dir(dot):
-        return None
+def _git(args: list[str], cwd: str | None = None) -> "subprocess.CompletedProcess[str]":
+    """Run GIT with `args` and the safe environment, or raise _GitFailed."""
     try:
-        with dot.open("rb") as f:
-            head = f.read(_GITFILE_LIMIT).decode("utf-8", "replace")
-    except OSError as exc:
-        return f"The .git file of {name} cannot be read: {exc.strerror}."
-    first = head.splitlines()[0].strip() if head.strip() else ""
-    if not first.startswith(_GITDIR) or not first[len(_GITDIR) :].strip():
-        return f"The .git file of {name} has no gitdir line. It is not a git repo."
-    target = (root / name / first[len(_GITDIR) :].strip()).resolve()
-    if not target.is_relative_to(root.resolve()):
+        return subprocess.run(
+            [GIT, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            env=_git_env(),
+            cwd=cwd,
+            timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _GitFailed(f"{GIT} cannot run: {exc}") from exc
+
+
+def _version_problem() -> str | None:
+    """Return why the git at GIT is not usable, or None for 2.44 or later."""
+    try:
+        done = _git(["--version"], cwd="/")
+    except _GitFailed as exc:
+        return f"{exc}. Install git {MIN_GIT[0]}.{MIN_GIT[1]} or later."
+    found = _VERSION.match(done.stdout.strip())
+    need = f"{MIN_GIT[0]}.{MIN_GIT[1]}"
+    if done.returncode != 0 or found is None:
+        return f"The version of {GIT} cannot be read. The reader needs git {need}."
+    have = (int(found.group(1)), int(found.group(2)))
+    if have < MIN_GIT:
         return (
-            f"The .git file of {name} points outside the source folder. "
-            "The reader refuses it."
+            f"{GIT} is version {have[0]}.{have[1]}. The reader needs git {need} "
+            f"or later. Install a newer git."
         )
     return None
 
 
-def _log(repo: Path) -> str:
-    """Return the output of `git log` in `repo`, or raise _GitFailed."""
+def _control(text: str) -> bool:
+    """Return True when `text` has a control character (a newline too)."""
+    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+
+
+def _inside(root: Path, path: Path, what: str) -> Path:
+    """Return `path` with its links resolved, or raise _Refused.
+
+    The reader refuses a path outside the source folder `root` (resolved).
+    """
+    real = path.resolve()
+    if not real.is_relative_to(root):
+        raise _Refused(f"{what} is outside the source folder. The reader refuses it")
+    return real
+
+
+def _small_text(root: Path, path: Path, what: str) -> str:
+    """Return the text of the small file `path`, which must be inside `root`."""
+    _inside(root, path, what)
+    try:
+        with path.open("rb") as f:
+            data = f.read(_SMALL_FILE_LIMIT + 1)
+    except OSError as exc:
+        raise _Refused(f"{what} cannot be read: {exc.strerror}") from exc
+    if len(data) > _SMALL_FILE_LIMIT:
+        raise _Refused(f"{what} is too large. The reader refuses it")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _Refused(f"{what} is not UTF-8 text. The reader refuses it") from exc
+
+
+def _gitdir_of_file(root: Path, repo: Path, dot: Path) -> Path:
+    """Return the git dir that the `.git` file `dot` names.
+
+    The whole file must be one `gitdir: <path>` line: only trailing white
+    space is stripped, and the path has no control character.
+    """
+    text = _small_text(root, dot, "The .git file").rstrip()
+    if not text.startswith(_GITDIR):
+        raise _Refused("The .git file does not start with 'gitdir: '")
+    rest = text[len(_GITDIR) :]
+    if _control(rest):
+        raise _Refused(
+            "The gitdir in the .git file has a second line or a control character"
+        )
+    return _inside(root, repo / rest, "The gitdir of the .git file")
+
+
+def _one_path(root: Path, path: Path, what: str) -> str:
+    """Return the path in the small file `path`, with no control character."""
+    text = _small_text(root, path, what).rstrip()
+    if not text or _control(text):
+        raise _Refused(f"{what} is not one path with no control character")
+    return text
+
+
+def _check_alternates(root: Path, objects: Path) -> None:
+    """Refuse alternates, also of alternates, that are outside `root`."""
+    todo = [(objects, 0)]
+    seen: set[Path] = set()
+    while todo:
+        here, depth = todo.pop()
+        if here in seen:
+            continue
+        seen.add(here)
+        alternates = here / "info" / "alternates"
+        if not (exists(alternates) or alternates.is_symlink()):
+            continue
+        if depth >= _ALTERNATES_DEPTH:
+            raise _Refused("The alternates chain is too deep. The reader refuses it")
+        for line in _small_text(root, alternates, "An alternates file").splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            if entry.startswith('"') or _control(entry):
+                raise _Refused("An alternates file has a quoted or odd line")
+            todo.append((_inside(root, here / entry, "An alternate"), depth + 1))
+
+
+def _check_config(root: Path, config: Path) -> None:
+    """Refuse a repo config that makes a partial clone or has an include."""
+    if not (exists(config) or config.is_symlink()):
+        return
+    _inside(root, config, f"The file {config.name}")
+    args = ["config", "--file", str(config), "--get-regexp", _REFUSED_KEYS]
+    try:
+        done = _git(args, cwd="/")
+    except _GitFailed as exc:
+        raise _Refused(str(exc)) from exc
+    if done.returncode == 1:
+        return
+    if done.returncode != 0:
+        raise _Refused(f"The file {config.name} cannot be read by git")
+    key = done.stdout.split(maxsplit=1)[0] if done.stdout.strip() else ""
+    if key.startswith("include"):
+        raise _Refused(f"The file {config.name} has an include. The reader refuses it")
+    raise _Refused(
+        f"The file {config.name} makes a partial clone or a promisor remote, so "
+        "git could fetch. The reader refuses it"
+    )
+
+
+def _git_dir(root: Path, repo: Path) -> Path:
+    """Return the checked git dir of `repo`, or raise _Refused.
+
+    `root` is the source folder with its links resolved. The reader refuses a
+    `.git` that is missing or a link; a git dir, common dir, `objects`,
+    `refs`, alternate or config outside `root`; and a config that makes a
+    partial clone, has a promisor remote or has an include.
+    """
+    dot = repo / ".git"
+    if dot.is_symlink():
+        raise _Refused("The .git is a link. The reader refuses it")
+    if not exists(dot):
+        raise _Refused("There is no .git. It is not a git repo")
+    if is_dir(dot):
+        gitdir = _inside(root, dot, "The .git")
+    else:
+        gitdir = _gitdir_of_file(root, repo, dot)
+    if not is_dir(gitdir):
+        raise _Refused("The gitdir of the .git file is not a folder")
+    dirs = [gitdir]
+    commondir = gitdir / "commondir"
+    if exists(commondir) or commondir.is_symlink():
+        text = _one_path(root, commondir, "The commondir file")
+        dirs.append(_inside(root, gitdir / text, "The commondir"))
+    for d in dirs:
+        for part in ("objects", "refs"):
+            path = d / part
+            if exists(path) or path.is_symlink():
+                _inside(root, path, f"The {part} folder")
+        _check_alternates(root, d / "objects")
+        for name in ("config", "config.worktree"):
+            _check_config(root, d / name)
+    return gitdir
+
+
+def _log(gitdir: Path, repo: Path) -> str:
+    """Return the output of `git log` for `gitdir`, or raise _GitFailed."""
     safe = [arg for pair in _SAFE_CONFIG for arg in ("-c", pair)]
     args = [
-        GIT,
-        "-C",
-        str(repo),
+        f"--git-dir={gitdir}",
+        f"--work-tree={repo}",
         *safe,
         "log",
         "--all",
@@ -135,20 +300,7 @@ def _log(repo: Path) -> str:
         _FORMAT,
         "--name-only",
     ]
-    try:
-        done = subprocess.run(
-            args,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            env=_git_env(),
-            timeout=GIT_TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _GitFailed(f"{GIT} cannot run: {exc}") from exc
+    done = _git(args, cwd="/")
     if done.returncode != 0:
         lines = done.stderr.strip().splitlines()
         why = lines[-1] if lines else f"exit code {done.returncode}"
@@ -264,9 +416,10 @@ def read_git(
     """Read the git source `src` and return its items and errors.
 
     Each folder in `src.path` whose name matches a glob in `src.include` is
-    read with `git log --all`. A folder with no `.git`, or a `git log` that
-    fails, is one error entry. The text of an item goes into the item only
-    through the owner's decisions (`apply`).
+    read with `git log --all`. A git older than 2.44 is one error entry, and
+    the reader reads nothing. A repo that the reader refuses (see `_git_dir`),
+    or a `git log` that fails, is one error entry. The text of an item goes
+    into the item only through the owner's decisions (`apply`).
     """
     result = ReadResult()
     where = str(src.path)
@@ -287,6 +440,11 @@ def read_git(
             (where, f"The git folder {where} cannot be read: {exc.strerror}.")
         )
         return result
+    problem = _version_problem()
+    if problem is not None:
+        result.errors.append((where, problem))
+        return result
+    root = src.path.resolve()
     owners = frozenset(a.lower() for a in src.owner_addresses)
     closed = [r for r in rules if r.never_open]
     for name in names:
@@ -298,12 +456,14 @@ def read_git(
             if kept is not None:
                 result.items.append(kept)
             continue
-        problem = _git_dir_problem(src.path, name)
-        if problem is not None:
-            result.errors.append((name, problem))
+        repo = src.path / name
+        try:
+            gitdir = _git_dir(root, repo)
+        except _Refused as exc:
+            result.errors.append((name, f"The repo {name}: {exc}."))
             continue
         try:
-            out = _log(src.path / name)
+            out = _log(gitdir, repo)
         except _GitFailed as exc:
             result.errors.append((name, f"The repo {name}: {exc}."))
             continue
