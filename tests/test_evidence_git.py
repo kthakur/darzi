@@ -9,15 +9,15 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from darzi.evidence import Item, ReadResult
 from darzi.evidence.config import HoldRule, SourceConfig, SourceKind
-from darzi.evidence.read_git import read_git
+from darzi.evidence.read_git import GIT, read_git
 from darzi.evidence.rules import Decision
 from darzi.evidence.store import open_index, replace_source, search
-from darzi.runs.commit import GIT, git_env
 
 OWNER = "test.person@example.com"
 PERSON = ("Test Person", OWNER)
@@ -30,7 +30,7 @@ def git(
     repo: Path, *args: str, author: tuple[str, str] = PERSON, when: str = ""
 ) -> str:
     """Run git in `repo` with no user or system config, as `author`."""
-    env = git_env()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
@@ -263,3 +263,125 @@ def test_refs_are_unique_and_go_into_the_store(tmp_path: Path) -> None:
 def test_same_repo_gives_same_items(tmp_path: Path) -> None:
     acme(tmp_path)
     assert read(tmp_path) == read(tmp_path)
+
+
+# Repo-local config and repo state must not make the reader run a command or
+# fetch. The tests below use only folders in tmp_path; no test uses the network.
+
+SAFE_ENV = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
+SAFE_CONFIG = (
+    "core.quotePath=false",
+    "protocol.allow=never",
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.sshCommand=false",
+)
+
+
+def test_git_runs_with_the_safe_env_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    acme(tmp_path)
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    real = subprocess.run
+
+    def spy(args: list[str], **kw: Any) -> Any:
+        calls.append((list(args), dict(kw["env"])))
+        return real(args, **kw)
+
+    monkeypatch.setenv("GIT_DIR", "/elsewhere")
+    monkeypatch.setattr("darzi.evidence.read_git.subprocess.run", spy)
+    assert len(read(tmp_path).items) == 3
+    assert len(calls) == 1
+    args, env = calls[0]
+    assert args[0] == GIT
+    assert env == SAFE_ENV
+    pairs = {args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"}
+    assert pairs == set(SAFE_CONFIG)
+    assert args.index("log") > max(i for i, a in enumerate(args) if a == "-c")
+    assert "--no-show-signature" in args
+
+
+def test_repo_fsmonitor_script_does_not_run(tmp_path: Path) -> None:
+    repo = acme(tmp_path / "archive")
+    marker = tmp_path / "ran"
+    script = tmp_path / "monitor.sh"
+    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+    script.chmod(0o755)
+    git(repo, "config", "core.fsmonitor", str(script))
+    git(repo, "config", "log.showSignature", "true")
+    res = read(tmp_path / "archive")
+    assert len(res.items) == 3
+    assert not marker.exists()
+
+
+def test_replace_refs_are_not_followed(tmp_path: Path) -> None:
+    repo = acme(tmp_path)
+    old = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "commit", "-q", "--amend", "-m", "Replaced text")
+    new = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "reset", "-q", "--hard", old)
+    git(repo, "replace", old, new)
+    refs = {i.ref: i.title for i in read(tmp_path).items}
+    # The old hash keeps its own text; it is not shown as the replacement.
+    assert refs[f"acme@{old}"] == "Write the install notes"
+
+
+def test_partial_clone_does_not_fetch(tmp_path: Path) -> None:
+    """A local `file://` server stands in for a remote: no network is used."""
+    server = acme(tmp_path / "server")
+    git(server, "config", "uploadpack.allowFilter", "true")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    git(archive, "clone", "-q", "--filter=tree:0", "--no-checkout",
+        f"file://{server}", "acme")  # fmt: skip
+    packs = archive / "acme" / ".git" / "objects" / "pack"
+    before = sorted(p.name for p in packs.iterdir())
+    res = read(archive)
+    assert sorted(p.name for p in packs.iterdir()) == before
+    assert len(res.errors) == 1 and res.errors[0][0] == "acme"
+
+
+def test_symlinked_dot_git_is_one_error(tmp_path: Path) -> None:
+    real = acme(tmp_path / "outside")
+    archive = tmp_path / "archive"
+    acme(archive)
+    (archive / "linked").mkdir()
+    (archive / "linked" / ".git").symlink_to(real / ".git")
+    res = read(archive)
+    assert len(res.items) == 3
+    assert len(res.errors) == 1 and res.errors[0][0] == "linked"
+    assert "link" in res.errors[0][1]
+
+
+def test_gitdir_outside_the_source_is_one_error(tmp_path: Path) -> None:
+    real = acme(tmp_path / "outside")
+    archive = tmp_path / "archive"
+    acme(archive)
+    (archive / "pointer").mkdir()
+    (archive / "pointer" / ".git").write_text(
+        f"gitdir: {real / '.git'}\n", encoding="utf-8"
+    )
+    (archive / "dotdot").mkdir()
+    (archive / "dotdot" / ".git").write_text(
+        "gitdir: ../../outside/.git\n", encoding="utf-8"
+    )
+    res = read(archive)
+    assert len(res.items) == 3
+    assert sorted(w for w, _ in res.errors) == ["dotdot", "pointer"]
+    assert all("outside" in why for _, why in res.errors)
+
+
+def test_gitdir_inside_the_source_is_read(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    repo = acme(archive)
+    git(repo, "worktree", "add", "-q", str(archive / "acme-side"))
+    res = read(archive)
+    assert res.errors == []
+    assert {i.folder for i in res.items} == {"acme", "acme-side"}

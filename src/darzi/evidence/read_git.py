@@ -17,9 +17,29 @@ from darzi.evidence import Item, ReadResult
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.rules import Decision, apply, match_rule
 from darzi.paths import exists, is_dir
-from darzi.runs.commit import GIT, git_env
 
+GIT = "/usr/bin/git"
 GIT_TIMEOUT = 300
+
+# The repos are not ours: their config and state must not make git run a
+# command or reach the network. Git gets only this environment: no variable
+# of the caller. The `-c` settings win over the repo config.
+_SAFE_ENV = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
+_SAFE_CONFIG = (
+    "core.quotePath=false",
+    "protocol.allow=never",
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.sshCommand=false",
+)
+_GITDIR = "gitdir:"
+_GITFILE_LIMIT = 4096
 
 # One record per commit: RS, then the fields with NUL between them, then a
 # NUL. `--name-only` puts the changed file names after the last NUL.
@@ -59,14 +79,54 @@ def _included(name: str, include: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, glob) for glob in include)
 
 
+def _git_env() -> dict[str, str]:
+    """Return the environment for git: only the safe set.
+
+    No variable of the caller goes to git, so no `GIT_*` variable does. The
+    reader does not read the environment (the tests of hard rule 6 count each
+    read in `src/`).
+    """
+    return dict(_SAFE_ENV)
+
+
+def _git_dir_problem(root: Path, name: str) -> str | None:
+    """Return why the reader refuses the `.git` of `<root>/<name>`, or None.
+
+    The reader refuses a `.git` that is missing or a link, and a `.git` file
+    whose `gitdir` is outside the source folder `root` after links resolve.
+    """
+    dot = root / name / ".git"
+    if dot.is_symlink():
+        return f"The folder {name} has a .git that is a link. The reader refuses it."
+    if not exists(dot):
+        return f"The folder {name} has no .git. It is not a git repo."
+    if is_dir(dot):
+        return None
+    try:
+        with dot.open("rb") as f:
+            head = f.read(_GITFILE_LIMIT).decode("utf-8", "replace")
+    except OSError as exc:
+        return f"The .git file of {name} cannot be read: {exc.strerror}."
+    first = head.splitlines()[0].strip() if head.strip() else ""
+    if not first.startswith(_GITDIR) or not first[len(_GITDIR) :].strip():
+        return f"The .git file of {name} has no gitdir line. It is not a git repo."
+    target = (root / name / first[len(_GITDIR) :].strip()).resolve()
+    if not target.is_relative_to(root.resolve()):
+        return (
+            f"The .git file of {name} points outside the source folder. "
+            "The reader refuses it."
+        )
+    return None
+
+
 def _log(repo: Path) -> str:
     """Return the output of `git log` in `repo`, or raise _GitFailed."""
+    safe = [arg for pair in _SAFE_CONFIG for arg in ("-c", pair)]
     args = [
         GIT,
         "-C",
         str(repo),
-        "-c",
-        "core.quotePath=false",
+        *safe,
         "log",
         "--all",
         "--no-color",
@@ -84,7 +144,7 @@ def _log(repo: Path) -> str:
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            env=git_env(),
+            env=_git_env(),
             timeout=GIT_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -238,14 +298,12 @@ def read_git(
             if kept is not None:
                 result.items.append(kept)
             continue
-        repo = src.path / name
-        if not exists(repo / ".git"):
-            result.errors.append(
-                (name, f"The folder {name} has no .git. It is not a git repo.")
-            )
+        problem = _git_dir_problem(src.path, name)
+        if problem is not None:
+            result.errors.append((name, problem))
             continue
         try:
-            out = _log(repo)
+            out = _log(src.path / name)
         except _GitFailed as exc:
             result.errors.append((name, f"The repo {name}: {exc}."))
             continue
