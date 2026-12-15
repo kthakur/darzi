@@ -1018,7 +1018,12 @@ text, and a row that a `drop` decision now covers is removed.
   an included folder is one error entry and no item. The hold rules check at
   most 16,000,000 characters of a file; a file with more text that no rule
   matches is held with the built-in rule `text-too-long` (no text, `error` says "decide to
-  release"), and `facts evidence decide` accepts that rule.
+  release"), and `facts evidence decide` accepts that rule. The test is
+  whether the extraction stopped early with text left, not the length of the
+  text it returned. A PDF that stops at the 2000-page limit or after 50
+  empty pages in a row is such a stop too: when no rule matches, it is held
+  with `text-too-long`, and `error` says why it stopped. A rule that matches
+  wins over `text-too-long`. pypdf log messages do not go to the terminal.
 
 ### Commands (E-6)
 

@@ -8,12 +8,15 @@ no external entity is read), and returns at most `limit` characters of text.
 It runs no program and makes no network call.
 """
 
+import contextlib
 import io
+import logging
 import os
 import re
 import stat
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Generator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -31,6 +34,18 @@ MAX_ZIP_ENTRIES = 5000
 MAX_UNZIPPED_BYTES = 256 * 1024 * 1024
 MAX_PDF_PAGES = 2000
 MAX_EMPTY_PDF_PAGES = 50
+
+# The notes of an early stop. The file-tree reader holds a file with one of
+# them (when no hold rule matches) and puts the note in `error`.
+TOO_LONG_NOTE = "text too long to check hold rules; decide to release"
+PDF_PAGES_NOTE = (
+    "PDF has more pages than the reader reads; the hold rules did not check "
+    "the rest; decide to release"
+)
+PDF_EMPTY_NOTE = (
+    "PDF reading stopped after too many empty pages in a row; the hold rules "
+    "did not check the rest; decide to release"
+)
 
 # The pypdf settings that bound bytes. Each one gets at most MAX_UNZIPPED_BYTES.
 _PDF_BYTE_LIMITS = (
@@ -191,27 +206,45 @@ def _core(archive: zipfile.ZipFile) -> dict[str, str]:
 
 
 class _Text:
-    """Collect lines of text up to `limit` characters."""
+    """Collect lines of text up to `limit` characters.
+
+    `stop` is the note of an early stop: "" when the collector kept all the
+    text it was given, else the reason that some text was not read.
+    """
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.lines: list[str] = []
         self.size = 0
+        self.stop = ""
 
     @property
     def full(self) -> bool:
         return self.size >= self.limit
 
+    def stop_early(self, note: str = TOO_LONG_NOTE) -> None:
+        """Record that the text goes on past the part that was read."""
+        if not self.stop:
+            self.stop = note
+
     def add(self, line: str) -> None:
-        if line and not self.full:
-            self.lines.append(line)
-            self.size += len(line) + 1
+        if not line:
+            return
+        if self.full:
+            self.stop_early()
+            return
+        self.lines.append(line)
+        self.size += len(line) + 1
 
-    def text(self) -> str:
-        return "\n".join(self.lines)[: self.limit]
+    def result(self) -> tuple[str, str]:
+        """Return the text (at most `limit` characters) and the stop note."""
+        text = "\n".join(self.lines)
+        if len(text) > self.limit:
+            self.stop_early()
+        return text[: self.limit], self.stop
 
 
-def _pptx(archive: zipfile.ZipFile, limit: int) -> str:
+def _pptx(archive: zipfile.ZipFile, limit: int) -> tuple[str, str]:
     """Return the text of the `a:t` elements of the slides, in slide order."""
     slides: list[tuple[int, str]] = []
     for name in archive.namelist():
@@ -221,25 +254,27 @@ def _pptx(archive: zipfile.ZipFile, limit: int) -> str:
     out = _Text(limit)
     for _, name in sorted(slides):
         if out.full:
+            # Fail closed: the slides after this one are not read.
+            out.stop_early()
             break
         root = ET.fromstring(archive.read(name))
         for para in root.iter(f"{_A}p"):
             out.add("".join(t.text or "" for t in para.iter(f"{_A}t")))
-    return out.text()
+    return out.result()
 
 
-def _xlsx(archive: zipfile.ZipFile, limit: int) -> str:
+def _xlsx(archive: zipfile.ZipFile, limit: int) -> tuple[str, str]:
     """Return the shared strings of the workbook, one on each line."""
     name = "xl/sharedStrings.xml"
     if name not in archive.namelist():
-        return ""
+        return "", ""
     out = _Text(limit)
     for item in ET.fromstring(archive.read(name)).iter(f"{_S}si"):
         out.add("".join(t.text or "" for t in item.iter(f"{_S}t")))
-    return out.text()
+    return out.result()
 
 
-def _docx(data: bytes, limit: int) -> str:
+def _docx(data: bytes, limit: int) -> tuple[str, str]:
     """Return the paragraphs and table cells of the document, in order.
 
     python-docx parses with `resolve_entities=False`, and `_open_zip` has
@@ -248,6 +283,8 @@ def _docx(data: bytes, limit: int) -> str:
     out = _Text(limit)
     for block in docx.Document(io.BytesIO(data)).iter_inner_content():
         if out.full:
+            # Fail closed: the blocks after this one are not read.
+            out.stop_early()
             break
         if isinstance(block, Table):
             for row in block.rows:
@@ -255,7 +292,7 @@ def _docx(data: bytes, limit: int) -> str:
                     out.add(cell.text)
         else:
             out.add(block.text)
-    return out.text()
+    return out.result()
 
 
 def _iso(when: datetime | None) -> str:
@@ -281,14 +318,35 @@ def _pdf_limits() -> dict[str, Any]:
     return limits
 
 
-def _pdf(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
-    """Return the text and the metadata of a PDF, within the pypdf limits.
+@contextlib.contextmanager
+def _quiet_pypdf() -> Generator[None]:
+    """Keep the log messages of pypdf off the terminal for this block.
 
-    The limits apply only for this call; pypdf restores its settings after.
-    A PDF over a limit raises ExtractError.
+    pypdf logs warnings with text from the file (a hostile file can put
+    control characters there). Python writes a log message with no handler
+    to stderr. In the block, the `pypdf` logger has only a NullHandler and
+    does not pass messages up. A corrupt file is still one ExtractError.
+    """
+    logger = logging.getLogger("pypdf")
+    quiet = logging.NullHandler()
+    propagate = logger.propagate
+    logger.addHandler(quiet)
+    logger.propagate = False
+    try:
+        yield
+    finally:
+        logger.removeHandler(quiet)
+        logger.propagate = propagate
+
+
+def _pdf(data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
+    """Return the text, the metadata and the stop note of a PDF.
+
+    The pypdf limits apply only for this call; pypdf restores its settings
+    after. A PDF over a limit raises ExtractError.
     """
     try:
-        with pypdf.apply_configuration(**_pdf_limits()):
+        with _quiet_pypdf(), pypdf.apply_configuration(**_pdf_limits()):
             return _pdf_read(data, limit)
     except LimitReachedError as exc:
         raise ExtractError(
@@ -296,12 +354,12 @@ def _pdf(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
         ) from exc
 
 
-def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
-    """Return the text of the pages, and the metadata.
+def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
+    """Return the text of the pages, the metadata and the stop note.
 
     The reader reads up to MAX_PDF_PAGES pages. It stops after
     MAX_EMPTY_PDF_PAGES pages in a row with no text (a scan, for example)
-    and keeps the text it has.
+    and keeps the text it has. A stop with pages left gives a stop note.
     """
     reader = pypdf.PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
@@ -309,7 +367,14 @@ def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
     out = _Text(limit)
     empty = 0
     for number, page in enumerate(reader.pages):
-        if out.full or number >= MAX_PDF_PAGES or empty >= MAX_EMPTY_PDF_PAGES:
+        if out.full:
+            out.stop_early()
+            break
+        if number >= MAX_PDF_PAGES:
+            out.stop_early(PDF_PAGES_NOTE)
+            break
+        if empty >= MAX_EMPTY_PDF_PAGES:
+            out.stop_early(PDF_EMPTY_NOTE)
             break
         text = page.extract_text()
         empty = 0 if text.strip() else empty + 1
@@ -327,35 +392,47 @@ def _pdf_read(data: bytes, limit: int) -> tuple[str, dict[str, str]]:
             except Exception:  # noqa: BLE001 - a bad date is no date
                 values[key] = ""
         meta = {k: " ".join(v.split()) for k, v in values.items() if v.strip()}
-    return out.text(), meta
+    text, stop = out.result()
+    return text, meta, stop
 
 
-def _text(data: bytes, limit: int) -> str:
-    """Return up to `limit` characters of the UTF-8 text `data`."""
+def _text(data: bytes, limit: int) -> tuple[str, str]:
+    """Return up to `limit` characters of the UTF-8 text `data`, and the note.
+
+    `head` holds more than `limit` characters when `data` is longer than it,
+    so a cut always shows as more than `limit` decoded characters.
+    """
     head = data[: limit * 4 + 3]
-    return head.decode("utf-8-sig", errors="replace")[:limit]
+    text = head.decode("utf-8-sig", errors="replace")
+    return text[:limit], (TOO_LONG_NOTE if len(text) > limit else "")
 
 
-def extract_data(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str]]:
-    """Return the text (at most `limit` characters) and metadata of `data`.
+def extract_data(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str], str]:
+    """Return the text (at most `limit` characters), metadata and stop note.
 
-    `name` gives the type. Raises ExtractError for a corrupt file or a file
-    over a limit.
+    `name` gives the type. The stop note is "" when the extraction read all
+    of the text. Else it says why it stopped early (the text limit, or a PDF
+    page limit), so text that nobody checked is left. Raises ExtractError
+    for a corrupt file or a file over a limit.
     """
     suffix = PurePosixPath(name).suffix.lower()
     try:
         if suffix in TEXT_SUFFIXES:
-            return _text(data, limit), {}
+            text, stop = _text(data, limit)
+            return text, {}, stop
         if suffix == ".pdf":
             return _pdf(data, limit)
         archive = _open_zip(data)
         with archive:
             meta = _core(archive)
             if suffix == ".pptx":
-                return _pptx(archive, limit), meta
+                text, stop = _pptx(archive, limit)
+                return text, meta, stop
             if suffix == ".xlsx":
-                return _xlsx(archive, limit), meta
-        return _docx(data, limit), meta
+                text, stop = _xlsx(archive, limit)
+                return text, meta, stop
+        text, stop = _docx(data, limit)
+        return text, meta, stop
     except ExtractError:
         raise
     except Exception as exc:  # noqa: BLE001 - a corrupt file is one error
@@ -377,4 +454,5 @@ def extract_text(
     """
     if not can_extract(path.name):
         return "", {}
-    return extract_data(path.name, read_bytes(str(path)), limit)
+    text, meta, _ = extract_data(path.name, read_bytes(str(path)), limit)
+    return text, meta

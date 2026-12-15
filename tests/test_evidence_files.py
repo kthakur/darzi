@@ -9,6 +9,7 @@ folder, and bounds the bytes, the zip entries and the text it reads.
 from __future__ import annotations
 
 import io
+import logging
 import os
 import zipfile
 import zlib
@@ -95,7 +96,8 @@ def xlsx(strings: list[str]) -> bytes:
 
 def docx_bytes(text: str, author: str = "Test Person") -> bytes:
     document = docx.Document()
-    document.add_paragraph(text)
+    for para in text.split("\n\n"):
+        document.add_paragraph(para)
     document.core_properties.author = author
     document.core_properties.last_modified_by = "Acme Editor"
     buf = io.BytesIO()
@@ -370,6 +372,79 @@ def test_a_real_rule_wins_over_text_too_long(
     for decisions in ((), (release,)):
         (item,) = read(tmp_path, (PAY,), decisions).items
         assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
+def test_early_stop_one_character_short_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The collector counts one line break for each line, so it stops with 99
+    # characters of text at a limit of 100. The hold word comes after the cut.
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    put(tmp_path, "work/edge.xlsx", xlsx(["a" * 99, "Your salary is 9999"]))
+    put(tmp_path, "work/fit.xlsx", xlsx(["a" * 99]))
+    put(tmp_path, "work/deck.pptx", pptx({1: "a" * 99, 2: "Your salary is 9999"}))
+    put(tmp_path, "work/plan.docx", docx_bytes("a" * 99 + "\n\nYour salary is 9999"))
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    items = by_ref(res)
+    for ref in ("work/edge.xlsx", "work/deck.pptx", "work/plan.docx"):
+        item = items[ref]
+        assert (item.status, item.rule, item.text) == ("held", "text-too-long", "")
+        assert "decide to release" in item.error
+    assert items["work/fit.xlsx"].status == "indexed"
+
+
+def test_pdf_page_limit_stop_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract_module, "MAX_PDF_PAGES", 2)
+    lines = [f"Acme line {n}" for n in range(5)]
+    put(tmp_path, "work/pages.pdf", pdf_bytes(lines, lines_per_page=1))
+    put(tmp_path, "work/two.pdf", pdf_bytes(lines[:2], lines_per_page=1))
+    pay = ["Your salary is 9999", *lines]
+    put(tmp_path, "work/pay.pdf", pdf_bytes(pay, lines_per_page=1))
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    items = by_ref(res)
+    stop = items["work/pages.pdf"]
+    assert (stop.status, stop.rule, stop.text) == ("held", "text-too-long", "")
+    assert "page" in stop.error and "decide to release" in stop.error
+    assert items["work/two.pdf"].status == "indexed"
+    assert (items["work/pay.pdf"].status, items["work/pay.pdf"].rule) == (
+        "held",
+        "pay",
+    )
+    release = Decision("files-test", "text-too-long", "*", "read")
+    released = by_ref(read(tmp_path, (PAY,), (release,)))
+    assert released["work/pages.pdf"].status == "indexed"
+    assert "Acme line 1" in released["work/pages.pdf"].text
+
+
+def test_pdf_empty_page_stop_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract_module, "MAX_EMPTY_PDF_PAGES", 2)
+    put(tmp_path, "work/scan.pdf", pdf_bytes([" ", " ", "Acme"], lines_per_page=1))
+    put(tmp_path, "work/blank.pdf", pdf_bytes([" ", " "], lines_per_page=1))
+    items = by_ref(read(tmp_path, rules=(PAY,)))
+    scan = items["work/scan.pdf"]
+    assert (scan.status, scan.rule) == ("held", "text-too-long")
+    assert "empty pages" in scan.error and "decide to release" in scan.error
+    assert items["work/blank.pdf"].status == "indexed"
+
+
+def test_broken_pdf_writes_no_pypdf_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    put(tmp_path, "work/broken.pdf", b"%PDF-1.4 broken")
+    put(tmp_path, "work/cut.pdf", pdf_bytes(["Acme"])[:-20])
+    res = read(tmp_path)
+    assert len(res.items) == 2
+    assert [r.name for r in caplog.records if r.name.startswith("pypdf")] == []
+    captured = capsys.readouterr()
+    assert "EOF" not in captured.err and "EOF" not in captured.out
+    assert logging.getLogger("pypdf").propagate is True
 
 
 def test_text_after_a_read_decision_is_cut_for_storage(tmp_path: Path) -> None:

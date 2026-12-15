@@ -26,10 +26,10 @@ from darzi.evidence.extract import (
 from darzi.evidence.rules import TEXT_TOO_LONG, Decision, apply, match_rule
 from darzi.paths import is_dir
 
-# The hold rules check at most this many characters of a file. A file with
-# more text is held with the rule `text-too-long`.
+# The hold rules check at most this many characters of a file. A file whose
+# extraction stopped early (more text, or a PDF page limit) and that no rule
+# matches is held with the rule `text-too-long`.
 HOLD_TEXT_LIMIT = 16_000_000
-TOO_LONG_NOTE = "text too long to check hold rules; decide to release"
 
 FIX_FILE = "Fix or remove the file."
 FIX_LINK = "Put the real file or folder there in place of the link."
@@ -170,7 +170,7 @@ class _Reader:
             # The hold rules see up to HOLD_TEXT_LIMIT characters; the item
             # keeps text_limit.
             data = read_bytes(name, dir_fd=dir_fd)
-            text, meta = extract_data(name, data, HOLD_TEXT_LIMIT)
+            text, meta, stop = extract_data(name, data, HOLD_TEXT_LIMIT)
         except ExtractError as exc:
             self.error(rel, f"The file {rel} {exc}. {FIX_FILE}")
             item = dataclasses.replace(item, error=str(exc))
@@ -180,10 +180,11 @@ class _Reader:
             item, people=_people(meta), text=text[: self.text_limit]
         )
         rule = match_rule(self.rules, {**fields, "body": text})
-        if rule is None and len(text) >= HOLD_TEXT_LIMIT:
-            # Fail closed: no rule matched, but the rules did not see all of
-            # the text. A rule that matched wins, so its decisions apply.
-            self.keep(dataclasses.replace(item, error=TOO_LONG_NOTE), TEXT_TOO_LONG)
+        if rule is None and stop:
+            # Fail closed: no rule matched, but the extraction stopped early,
+            # so the rules did not see all of the text. A rule that matched
+            # wins, so its decisions apply.
+            self.keep(dataclasses.replace(item, error=stop), TEXT_TOO_LONG)
             return
         self.keep(item, rule)
 
