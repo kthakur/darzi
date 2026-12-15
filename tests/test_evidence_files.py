@@ -306,6 +306,7 @@ def test_corrupt_files_give_error_rows(tmp_path: Path) -> None:
         "work/broken.pptx",
     ]
     assert items["work/good.txt"].text == "fine"
+    assert all(r.endswith("Fix or remove the file.") for _, r in res.errors)
 
 
 def test_unreadable_file_is_an_error_not_a_crash(tmp_path: Path) -> None:
@@ -331,11 +332,31 @@ def test_text_limit_cuts_text(tmp_path: Path) -> None:
     assert item.text == "b" * 10
 
 
+def test_hold_rule_sees_text_after_the_limit(tmp_path: Path) -> None:
+    put(tmp_path, "work/long.txt", b"plain words " * 3000 + b"salary")
+    put(tmp_path, "work/deck.pptx", pptx({1: "plain " * 5000, 2: "salary"}))
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    for item in res.items:
+        assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
+def test_text_after_a_read_decision_is_cut_for_storage(tmp_path: Path) -> None:
+    put(tmp_path, "work/long.txt", b"plain words " * 3000 + b"salary")
+    read_all = Decision("files-test", "pay", "*", "read")
+    (item,) = read(tmp_path, (PAY,), (read_all,), text_limit=100).items
+    assert (item.status, item.rule) == ("indexed", "pay")
+    assert item.text == ("plain words " * 10)[:100]
+
+
 def test_missing_folder_and_wrong_kind_are_errors(tmp_path: Path) -> None:
     res = read(tmp_path / "nope")
     assert res.items == [] and len(res.errors) == 1
+    assert res.failed is True
     wrong = read_files(source(tmp_path, kind="mail"), (), (), 100)
     assert wrong.items == [] and "not files" in wrong.errors[0][1]
+    assert wrong.failed is True
+    assert wrong.errors[0][1].endswith("Fix the kind in facts.toml.")
 
 
 def test_refs_are_unique_and_order_is_stable(tmp_path: Path) -> None:

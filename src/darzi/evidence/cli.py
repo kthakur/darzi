@@ -38,7 +38,7 @@ from darzi.evidence.rules import (
     add_decision,
     load_decisions,
 )
-from darzi.evidence.store import open_index, replace_source, search
+from darzi.evidence.store import open_index, replace_source, rows_of_folders, search
 from darzi.facts.repo import InputError, find_repo
 from darzi.paths import is_file
 from darzi.runs.approve import safe
@@ -197,26 +197,37 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     so it counts once in `errors`. An item that has `error` set (a file that
     the file reader could not read) is also a row, so it counts once by its
     status as well.
+
+    The rows change only where the reader ran. A source that failed as a
+    whole keeps all its old rows; a folder that the reader skipped (a git
+    repo that it refused or could not read) keeps its old rows.
     """
     root, config = _setup(repo_arg)
     src = _source(config, source_id)
     decisions = load_decisions(root)
     reader = READERS[src.kind]
     result = reader(src, config.holds, _without_drops(decisions), config.text_limit)
+    errors = len(result.errors)
+    for where, reason in result.errors:
+        print(safe(f"error {where}: {reason}"), file=sys.stderr)
+    if result.failed:
+        print(f"{src.id}: not indexed. The old rows stay. errors {errors}.")
+        return 1
     kept, dropped = _split(result.items, decisions)
     conn = open_index(config.index)
     try:
-        replace_source(conn, src.id, kept)
+        old = rows_of_folders(conn, src.id, result.skipped)
+        replace_source(conn, src.id, [*kept, *old])
     finally:
         conn.close()
-    for where, reason in result.errors:
-        print(safe(f"error {where}: {reason}"), file=sys.stderr)
     counts = {s: sum(1 for i in kept if i.status == s) for s in STATUSES}
-    errors = len(result.errors)
     print(
         f"{src.id}: indexed {counts['indexed']}, held {counts['held']}, "
         f"metadata {counts['metadata']}, dropped {dropped}, errors {errors}."
     )
+    if result.skipped:
+        names = ", ".join(result.skipped)
+        print(safe(f"The old rows of these folders stay: {names}."))
     if counts["held"]:
         print("Run facts evidence held to see the held items.")
     return 1 if errors else 0
@@ -266,12 +277,15 @@ def _held(repo_arg: Path | None, source_id: str | None) -> int:
                 last = source
             span = f"{str(first)[:10]} to {str(final)[:10]}" if first else "no date"
             lines.append(f"  {rule}  {count}  {span}")
-            titles = conn.execute(
-                "SELECT title FROM items WHERE status = 'held' AND source = ? "
+            examples = conn.execute(
+                "SELECT title, ref FROM items WHERE status = 'held' AND source = ? "
                 "AND rule = ? ORDER BY date, ref LIMIT ?",
                 (source, rule, EXAMPLES),
             ).fetchall()
-            lines += [f"    - {_one_line(str(t)) or '(no title)'}" for (t,) in titles]
+            lines += [
+                f"    - {_one_line(str(t)) or '(no title)'}  ref: {r}"
+                for t, r in examples
+            ]
     except sqlite3.Error as exc:
         raise InputError(
             f"The evidence index cannot be read: {exc}. "

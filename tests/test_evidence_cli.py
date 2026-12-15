@@ -13,6 +13,8 @@ import pytest
 import yaml
 
 from darzi.cli import main
+from darzi.evidence.read_git import GIT
+from tests.test_evidence_git import acme, commit, init
 from tests.test_evidence_mail import emlx, message, put
 
 INBOX = "Acme.mbox/INBOX.mbox"
@@ -211,6 +213,77 @@ def test_index_inside_git_repo_exit_2(
     (tmp_path / "store" / ".git").mkdir(parents=True)
     assert run(root, "index", "mail-test") == 2
     assert "outside every git repo" in capsys.readouterr().err
+
+
+def test_index_missing_source_folder_keeps_the_old_rows(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    captured = capsys.readouterr()
+    assert "does not exist" in captured.err
+    assert "The old rows stay" in captured.out
+    assert run(root, "search", "pgwidget", "--json") == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["ref"] for r in rows] == ["m1@example.com"]
+
+
+def git_root(tmp_path: Path) -> Path:
+    """Return a data root with one git source of two repos."""
+    data = tmp_path / "groot"
+    data.mkdir()
+    (data / "master.yaml").write_text("{}\n", encoding="utf-8")
+    (data / "facts.toml").write_text(
+        "[evidence]\n"
+        f"index = '{tmp_path / 'store' / 'evidence.db'}'\n\n"
+        "[[evidence.source]]\n"
+        'id = "git-test"\n'
+        'kind = "git"\n'
+        f"path = '{tmp_path / 'repos'}'\n"
+        'include = ["*"]\n',
+        encoding="utf-8",
+    )
+    return data
+
+
+@pytest.mark.skipif(not Path(GIT).exists(), reason=f"no {GIT}")
+def test_index_refused_repo_keeps_its_old_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = git_root(tmp_path)
+    acme(tmp_path / "repos")
+    other = init(tmp_path / "repos" / "other")
+    commit(other, "a.txt", "First pgwidget change")
+    assert run(data, "index", "git-test") == 0
+    config = tmp_path / "repos" / "acme" / ".git" / "config"
+    with config.open("a", encoding="utf-8") as f:
+        f.write("[include]\n\tpath = elsewhere\n")
+    commit(other, "b.txt", "Second pgwidget change")
+    capsys.readouterr()
+    assert run(data, "index", "git-test") == 1
+    captured = capsys.readouterr()
+    assert "include" in captured.err
+    assert "acme" in captured.out
+    assert run(data, "search", "widget OR typo OR install", "--json") == 0
+    titles = {r["title"] for r in json.loads(capsys.readouterr().out)}
+    assert {"Add the widget", "Fix a typo", "Write the install notes"} <= titles
+    assert run(data, "search", "pgwidget", "--json") == 0
+    titles = {r["title"] for r in json.loads(capsys.readouterr().out)}
+    assert titles == {"First pgwidget change", "Second pgwidget change"}
+
+
+def test_held_shows_the_ref_of_each_example(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pay(root, 1)
+    run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "held") == 0
+    out = capsys.readouterr().out
+    assert "- Payslip month 1  ref: m101@example.com" in out
 
 
 def test_search_filters_and_json(

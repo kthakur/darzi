@@ -193,8 +193,9 @@ code is 1. The signed `facts finalize RUN` makes no copy.
 
 ## 6. Commands
 
-All commands accept `--repo PATH` and `--json`. JSON output has
-`"schema_version"`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid
+All commands accept `--repo PATH` and `--json`, except the `facts evidence`
+commands: of these, only `facts evidence search` accepts `--json`. JSON output
+has `"schema_version"`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid
 input. A `rules.yaml` or a `base.map.json` that lacks a key that a rule of the
 command can read is invalid input: the command tests the keys before it runs the
 rules, prints a short message that names the key, and gives exit code 2. No
@@ -242,7 +243,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts doctor` | Checks the renderer, LibreOffice, the signer key and its fingerprint, and the OpenSSH version; with `[approval.passkey]` also the passkey settings, the passkey port and Tailscale Serve (see "The passkey path") | Changed |
 | `facts workflow apply` | Prints `workflows/apply.md` | New |
 | `facts evidence index SOURCE_ID` | Runs the reader for the `kind` of that source, then replaces the rows of that source in the evidence index. Prints the counts: indexed, held, metadata, dropped, errors. Exit code 1 when errors > 0. | New (E-6, section 16) |
-| `facts evidence held [--source ID]` | Groups the `held` rows by source and rule. For each group, prints the count, the first and last date, and up to 5 example titles. | New (E-6, section 16) |
+| `facts evidence held [--source ID]` | Groups the `held` rows by source and rule. For each group, prints the count, the first and last date, and up to 5 example titles, each with its `ref`. | New (E-6, section 16) |
 | `facts evidence decide SOURCE_ID RULE ACTION [--ref REF]` | Records one owner decision in `evidence-decisions.yaml`. ACTION is `read`, `metadata` or `drop`. Exit code 2 for an unknown source, rule or action. | New (E-6, section 16) |
 | `facts evidence search QUERY [--source ID] [--from YYYY-MM] [--to YYYY-MM] [--status S] [--limit N] [--json]` | Searches the evidence index (read only). Prints date, source, title, people, `ref` and the first 200 characters of text. | New (E-6, section 16) |
 | `facts evidence check PAGE.md` | Checks the tags of one record page against the evidence index (read only) and the data root. | New (E-6, section 16) |
@@ -912,8 +913,11 @@ The table `items` has the columns of `Item` and the primary key
 `(source, ref)`. The FTS5 table `items_fts(title, people, text)` uses
 `content='items'`, with insert, update and delete triggers. The store refuses
 an index file inside a git repo (it looks for a `.git` folder from the folder
-of the file upward). It replaces all rows of one source in one transaction. It
+of the file upward, after it resolves links; a `.git` file of a worktree
+counts). It replaces all rows of one source in one transaction. It
 stores `text` only for an `indexed` row; each other row gets an empty text.
+Two items of one source with the same `ref` are invalid input (exit code 2),
+and the old rows stay.
 
 `[evidence]` in `facts.toml`:
 
@@ -937,7 +941,8 @@ never_open = false
 ```
 
 A source with an unknown `kind` is invalid input (exit code 2). The message
-names the source id.
+names the source id. A relative `path` or `index` is relative to the data
+root. The configuration is strict: an unknown key is invalid input.
 
 ### Hold rules and decisions (E-2)
 
@@ -947,7 +952,8 @@ letter case ignored. The first rule that matches applies.
 `evidence-decisions.yaml` in the data root holds the owner's decisions. Each
 decision has `source`, `rule`, `ref` and `action`. `ref = "*"` means each item
 of that source and rule. A decision for one `ref` wins over `*`. darzi writes
-the file in a stable order. A missing file means no decisions.
+the file in a stable order. A new decision replaces the decision for the same
+source, rule and `ref`. A missing or empty file means no decisions.
 
 | Rule matches | Decision | Result |
 |---|---|---|
@@ -963,22 +969,50 @@ Each reader takes one source, the hold rules, the decisions and `text_limit`,
 and returns a `ReadResult`. Each reader reads only the folders that match
 `include`. A file that the reader cannot read is one error entry, not a stop.
 The text of an item goes into the item only through the decision table above.
+The hold rules see the full text; the item keeps at most `text_limit`
+characters. Under the source folder, a reader follows no link and reads only
+regular files.
+
+A source that fails as a whole (a wrong `kind`, a missing folder, a git that
+is too old) is one error entry: `facts evidence index` keeps all old rows of
+the source and gives exit code 1. The rows change only where the reader ran:
+a git repo that the reader refuses or cannot read keeps its old rows.
 
 - **Mail** (`kind = "mail"`): Apple Mail `.emlx` files. `ref` is the
   `Message-ID` (if there is none: the path relative to the source folder).
   `thread` is the first id of `References`, else `In-Reply-To`,
   else `ref`. `sent_by_owner` is true when the `From` address is in
   `owner_addresses`. The body is the `text/plain` part, else the `text/html`
-  part with the tags removed.
+  part with the tags removed. An `include` glob matches the `.mbox` folder of
+  a file or the folder that holds the file, so `Acme.mbox/*` reads the nested
+  `Acme.mbox/INBOX.mbox/Messages/` and the flat `Acme.mbox/Messages/`. A
+  repeated `Message-ID`: the files are read in path order; the first keeps the
+  id, the next ones get `#2`, `#3`. A `never_open` rule applies to the folder
+  and the file name. An unknown charset is read as UTF-8 with replacement. A
+  link (to a file or a folder) in an included `.mbox` folder, a pipe or other
+  file that is not a regular file, and a file over 64 MiB are each one error
+  entry.
 - **Git** (`kind = "git"`): each repo in the source folder that matches
   `include`, read with `git log --all`. `ref` is `<repo name>@<hash>`. The
   text is the full message and the names of the changed files.
   `sent_by_owner` is true when the author address is in `owner_addresses`.
+  The reader needs git 2.44 or later. It runs git with a fixed environment,
+  no system or global config, settings that override the repo config
+  commands, no hooks and no network. It refuses a repo with a partial clone
+  or a promisor remote, an include in its config, a link in its git dir, or
+  a git dir, commondir or alternate outside the source folder. Output that is
+  not a whole commit record is one error entry; no commit is left out
+  without one.
 - **Files** (`kind = "files"`): a file tree. `ref` is the path relative to the
   source folder. Text comes from `.docx`, `.pdf`, `.pptx`, `.xlsx`, `.txt` and
   `.md`; each other type is indexed with no text. A `never_open` rule is
   checked on the name and the folder before the reader opens the file. A
-  corrupt file gives an item with `error` set and no text.
+  corrupt file gives an item with `error` set and no text. Limits: 64 MiB for
+  each file, 5000 zip entries, 256 MiB unzipped, 2000 PDF pages (the reader
+  stops after 50 empty pages in a row) and the pypdf limits for each PDF
+  stream. No limit bounds the memory for a whole PDF (a known limit). An XML
+  part with a DTD is refused. A link or a file that is not a regular file in
+  an included folder is one error entry and no item.
 
 ### Commands (E-6)
 
@@ -986,19 +1020,23 @@ Run from the data root. Section 6 lists them.
 
 - `facts evidence index SOURCE_ID`: reads one source and replaces its rows.
   Prints the counts: indexed, held, metadata, dropped, errors. Exit code 0, or
-  1 when errors > 0.
+  1 when errors > 0. A source that failed as a whole keeps its old rows (see
+  Readers).
 - `facts evidence held [--source ID]`: groups the `held` rows by source and
   rule. For each group it prints the count, the first and last date, and up to
-  5 example titles. Exit code 0.
+  5 example titles, each with its `ref` for `decide --ref`. Exit code 0.
 - `facts evidence decide SOURCE_ID RULE ACTION [--ref REF]`: adds one decision.
   ACTION is `read`, `metadata` or `drop`. Exit code 2 for an unknown source,
   rule or action. The next `facts evidence index` of that source follows it.
 - `facts evidence search QUERY [--source ID] [--from YYYY-MM] [--to YYYY-MM]
   [--status S] [--limit N] [--json]`: prints date, source, title, people, `ref`
-  and the first 200 characters of text, in date order.
+  and the first 200 characters of text, in date order. `--from` and `--to`
+  match the start of the date (a prefix), both months included. Search text
+  that is not valid FTS5 is invalid input (exit code 2).
 - `facts evidence check PAGE.md`: the page check, below.
 
-`search` and `check` open the index read only.
+`search` and `check` open the index read only. The README section on the
+evidence index keeps the README at 380 lines or fewer.
 
 ### The page check
 
@@ -1011,6 +1049,9 @@ from, with tags:
   `## Owner statements`, as a line `- oN (YYYY-MM-DD): text`.
 - Status: a sentence with only `e` or `p` tags is "shown". A sentence may add
   `[inferred: <reason>]`. A sentence with an `[oN]` tag is "confirmed".
+- Brackets: inside a tag, `\[`, `\]` and `\\` stand for `[`, `]` and `\`; a
+  backslash before another character stays a backslash. So the file
+  `a[1].txt` is `[e:files-test:a\[1\].txt]`. A bare `[` or `]` ends the tag.
 
 Checked sections: each section except the header block before the first `##`
 and `## Owner statements`. A sentence is text up to `.`, `?` or `!`, then its
@@ -1025,15 +1066,13 @@ Findings (exit code 1):
 - a `p` path that does not exist;
 - an `oN` that is not defined.
 
-Example (synthetic):
+Example (synthetic; indented, so that its headings are not SPEC headings):
 
-```markdown
-## What I did
+    ## What I did
 
-I drew the install flow for Acme. [e:mail-test:m1]
-I chose the layout. [o1]
+    I drew the install flow for Acme. [e:mail-test:m1]
+    I chose the layout. [o1]
 
-## Owner statements
+    ## Owner statements
 
-- o1 (2026-01-01): I made the layout decision.
-```
+    - o1 (2026-01-01): I made the layout decision.

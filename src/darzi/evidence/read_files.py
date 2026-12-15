@@ -15,11 +15,21 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from darzi.evidence import Item, ReadResult
+from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
-from darzi.evidence.extract import ExtractError, can_extract, extract_data, read_bytes
+from darzi.evidence.extract import (
+    FULL_TEXT,
+    ExtractError,
+    can_extract,
+    extract_data,
+    read_bytes,
+)
 from darzi.evidence.rules import Decision, apply, match_rule
 from darzi.paths import is_dir
+
+FIX_FILE = "Fix or remove the file."
+FIX_LINK = "Put the real file or folder there in place of the link."
+FIX_FOLDER = "Check the permissions of the folder."
 
 
 def _included(folder: str, include: Sequence[str]) -> bool:
@@ -112,7 +122,7 @@ class _Reader:
                     self.error(
                         rel,
                         f"The folder {rel} is a link. The reader does not "
-                        "follow links.",
+                        f"follow links. {FIX_LINK}",
                     )
 
     def file(self, folder: str, name: str, dir_fd: int) -> None:
@@ -121,16 +131,24 @@ class _Reader:
         try:
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except OSError as exc:
-            self.error(rel, f"The file {rel} cannot be read: {exc.strerror}.")
+            self.error(
+                rel,
+                f"The file {rel} cannot be read: {exc.strerror}. "
+                "Check the permissions of the file.",
+            )
             return
         if stat.S_ISLNK(info.st_mode):
             self.error(
-                rel, f"The file {rel} is a link. The reader does not follow links."
+                rel,
+                f"The file {rel} is a link. The reader does not follow links. "
+                f"{FIX_LINK}",
             )
             return
         if not stat.S_ISREG(info.st_mode):
             self.error(
-                rel, f"The file {rel} is not a regular file. The reader skips it."
+                rel,
+                f"The file {rel} is not a regular file. The reader skips it. "
+                "Remove it from the folder.",
             )
             return
         item = _item(self.src, folder, name, info)
@@ -145,11 +163,10 @@ class _Reader:
             self.keep(item, match_rule(self.rules, fields))
             return
         try:
-            text, meta = extract_data(
-                name, read_bytes(name, dir_fd=dir_fd), self.text_limit
-            )
+            # The hold rules see the full text; the item keeps text_limit.
+            text, meta = extract_data(name, read_bytes(name, dir_fd=dir_fd), FULL_TEXT)
         except ExtractError as exc:
-            self.error(rel, f"The file {rel} {exc}.")
+            self.error(rel, f"The file {rel} {exc}. {FIX_FILE}")
             item = dataclasses.replace(item, error=str(exc))
             self.keep(item, match_rule(self.rules, fields))
             return
@@ -163,7 +180,10 @@ class _Reader:
 
         def unreadable(exc: OSError) -> None:
             where = str(exc.filename) if exc.filename else str(root)
-            self.error(where, f"The folder {where} cannot be read: {exc.strerror}.")
+            self.error(
+                where,
+                f"The folder {where} cannot be read: {exc.strerror}. {FIX_FOLDER}",
+            )
 
         for here, dirs, files, dir_fd in os.fwalk(
             root, onerror=unreadable, follow_symlinks=False
@@ -174,8 +194,9 @@ class _Reader:
             try:
                 self.links(folder, dirs, dir_fd)
             except OSError as exc:
+                why = exc.strerror
                 self.error(
-                    folder, f"The folder {folder} cannot be read: {exc.strerror}."
+                    folder, f"The folder {folder} cannot be read: {why}. {FIX_FOLDER}"
                 )
                 dirs.clear()
                 continue
@@ -204,13 +225,15 @@ def read_files(
     reader = _Reader(src, rules, decisions, text_limit)
     where = str(src.path)
     if src.kind != "files":
-        reader.error(where, f"The source {src.id} is of kind {src.kind}, not files.")
-        return reader.result
+        return source_failed(
+            where,
+            f"The source {src.id} is of kind {src.kind}, not files. "
+            "Fix the kind in facts.toml.",
+        )
     if not is_dir(src.path):
-        reader.error(
+        return source_failed(
             where, f"The files folder {where} does not exist. Fix the source path."
         )
-        return reader.result
     # The source path is the owner's setting: a link there is followed one
     # time. Under it, no link is followed.
     reader.walk(src.path.resolve())

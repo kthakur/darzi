@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from darzi.evidence import Item, ReadResult
+from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.rules import Decision, apply, match_rule
 from darzi.paths import exists, is_dir
@@ -56,6 +56,7 @@ _GITDIR = "gitdir: "
 _SMALL_FILE_LIMIT = 65536
 _ALTERNATES_DEPTH = 5
 _VERSION = re.compile(r"git version (\d+)\.(\d+)")
+_FIX_REPO = "Fix the repo, or take it out of include."
 
 # One record per commit: RS, then the fields with NUL between them, then a
 # NUL. `--name-only` puts the changed file names after the last NUL.
@@ -137,7 +138,10 @@ def _version_problem() -> str | None:
     found = _VERSION.match(done.stdout.strip())
     need = f"{MIN_GIT[0]}.{MIN_GIT[1]}"
     if done.returncode != 0 or found is None:
-        return f"The version of {GIT} cannot be read. The reader needs git {need}."
+        return (
+            f"The version of {GIT} cannot be read. The reader needs git {need} "
+            "or later. Install a newer git."
+        )
     have = (int(found.group(1)), int(found.group(2)))
     if have < MIN_GIT:
         return (
@@ -351,13 +355,33 @@ def _log(gitdir: Path, repo: Path) -> str:
     return done.stdout
 
 
-def _commits(out: str) -> list[_Commit]:
-    """Return the commits in the output `out` of `_log`, in git's order."""
+def _records(out: str) -> tuple[list[str], bool]:
+    """Return the commit records of `out`, and True when a bad part is left.
+
+    A message or an author name can hold the byte RS, so a split on RS can
+    cut one record in parts. No field holds a NUL (git cuts `%B` at a NUL),
+    so a whole record has 5 NULs: the parts are joined again, with RS, until
+    the record has them. Parts left at the end with too few NULs are bad.
+    """
+    records: list[str] = []
+    part = ""
+    for piece in out.split(_RS)[1:]:
+        part = f"{part}{_RS}{piece}" if part else piece
+        if part.count(_FS) >= 5:
+            records.append(part)
+            part = ""
+    return records, bool(part)
+
+
+def _commits(out: str) -> tuple[list[_Commit], bool]:
+    """Return the commits in the output `out` of `_log`, in git's order.
+
+    The second value is True when the end of `out` is not a whole record.
+    """
+    records, bad = _records(out)
     commits: list[_Commit] = []
-    for record in out.split(_RS)[1:]:
-        fields = record.split(_FS)
-        if len(fields) < 6:
-            continue
+    for record in records:
+        fields = record.split(_FS, 5)
         files = tuple(f for f in fields[5].splitlines() if f.strip())
         commits.append(
             _Commit(
@@ -369,7 +393,7 @@ def _commits(out: str) -> list[_Commit]:
                 files=files,
             )
         )
-    return commits
+    return commits, bad
 
 
 def _date(text: str) -> str:
@@ -460,33 +484,35 @@ def read_git(
 
     Each folder in `src.path` whose name matches a glob in `src.include` is
     read with `git log --all`. A git older than 2.44 is one error entry, and
-    the reader reads nothing. A repo that the reader refuses (see `_git_dir`),
-    or a `git log` that fails, is one error entry. The text of an item goes
-    into the item only through the owner's decisions (`apply`).
+    the reader reads nothing (`failed`). A repo that the reader refuses (see
+    `_git_dir`), or a `git log` that fails, is one error entry, and its name
+    goes in `skipped`. Output that is not a whole commit record is one error
+    entry. The text of an item goes into the item only through the owner's
+    decisions (`apply`).
     """
-    result = ReadResult()
     where = str(src.path)
     if src.kind != "git":
-        result.errors.append(
-            (where, f"The source {src.id} is of kind {src.kind}, not git.")
+        return source_failed(
+            where,
+            f"The source {src.id} is of kind {src.kind}, not git. "
+            "Fix the kind in facts.toml.",
         )
-        return result
     if not is_dir(src.path):
-        result.errors.append(
-            (where, f"The git folder {where} does not exist. Fix the source path.")
+        return source_failed(
+            where, f"The git folder {where} does not exist. Fix the source path."
         )
-        return result
     try:
         names = _repos(src.path)
     except OSError as exc:
-        result.errors.append(
-            (where, f"The git folder {where} cannot be read: {exc.strerror}.")
+        return source_failed(
+            where,
+            f"The git folder {where} cannot be read: {exc.strerror}. "
+            "Check the permissions of the folder.",
         )
-        return result
     problem = _version_problem()
     if problem is not None:
-        result.errors.append((where, problem))
-        return result
+        return source_failed(where, problem)
+    result = ReadResult()
     root = src.path.resolve()
     owners = frozenset(a.lower() for a in src.owner_addresses)
     closed = [r for r in rules if r.never_open]
@@ -502,15 +528,23 @@ def read_git(
         repo = src.path / name
         try:
             gitdir = _git_dir(root, repo)
-        except _Refused as exc:
-            result.errors.append((name, f"The repo {name}: {exc}."))
-            continue
-        try:
             out = _log(gitdir, repo)
-        except _GitFailed as exc:
-            result.errors.append((name, f"The repo {name}: {exc}."))
+        except (_Refused, _GitFailed) as exc:
+            result.errors.append(
+                (name, f"The repo {name}: {exc}. {_FIX_REPO} Its old rows stay.")
+            )
+            result.skipped.append(name)
             continue
-        for c in _commits(out):
+        commits, bad = _commits(out)
+        if bad:
+            result.errors.append(
+                (
+                    name,
+                    f"The repo {name}: the end of the git log output cannot be "
+                    f"read as a commit. The reader skips it. {_FIX_REPO}",
+                )
+            )
+        for c in commits:
             item, fields = _item(src, name, c, owners, text_limit)
             kept = apply(item, match_rule(rules, fields), decisions)
             if kept is not None:

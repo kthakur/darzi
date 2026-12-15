@@ -1,4 +1,4 @@
-"""The record page check (docs/SPEC.md section 16, E-6).
+r"""The record page check (docs/SPEC.md section 16, E-6).
 
 A record page is a Markdown file. Each sentence of a checked section must show
 where it comes from, with tags:
@@ -8,6 +8,9 @@ where it comes from, with tags:
 - `[oN]`: an owner statement, defined in the section `## Owner statements` of
   the same page as a line `- oN (YYYY-MM-DD): text`.
 - `[inferred: <reason>]`: an optional reason; it is not evidence.
+
+Inside a tag, `\[`, `\]` and `\\` stand for `[`, `]` and `\`, so that a
+ref or a path can hold a bracket, for example `[e:files-test:a\[1\].txt]`.
 
 The checked sections are each section after the first `##` heading, except
 `## Owner statements`. A sentence is text up to `.`, `?` or `!`, then its
@@ -36,8 +39,12 @@ _SECTION = re.compile(r"^##(?!#)\s*(.*?)\s*$")
 _HEADING = re.compile(r"^#{1,6}(\s|$)")
 _IMAGE = re.compile(r"^!\[[^\]]*\]\([^)]*\)$")
 _LIST_MARK = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
-_TAG = re.compile(r"\[([^\[\]\n]*)\]")
-_TRAILING_TAG = re.compile(r"\s*\[([^\[\]\n]*)\]")
+# Inside a tag, `\[`, `\]` and `\\` stand for `[`, `]` and `\`; a backslash
+# before any other character is a backslash. A bare `[` or `]` ends the tag.
+_TAG_TEXT = r"\[((?:\\.|[^\[\]\\\n])*)\]"
+_TAG = re.compile(_TAG_TEXT)
+_TRAILING_TAG = re.compile(r"\s*" + _TAG_TEXT)
+_ESCAPE = re.compile(r"\\([\[\]\\])")
 _OWNER_ID = re.compile(r"o\d+")
 _OWNER_LINE = re.compile(r"^\s*[-*+]\s+(o\d+)\s+\((\d{4}-\d{2}-\d{2})\):\s*\S")
 
@@ -56,6 +63,11 @@ def _is_tag(content: str) -> bool:
         or content == "inferred"
         or content.startswith("inferred:")
     )
+
+
+def _unescape(text: str) -> str:
+    r"""Return the tag text `text` with `\[`, `\]` and `\\` read."""
+    return _ESCAPE.sub(r"\1", text)
 
 
 def _read(page: Path) -> list[str]:
@@ -187,7 +199,7 @@ def _check_sentence(
 
     sourced = [t for t in tags if not t.startswith("inferred")]
     if not sourced and re.search(r"\w", plain):
-        add("EV-1", f"sentence has no evidence tag: '{plain}'")
+        add("EV-1", f"sentence has no evidence tag: '{plain}'. Add an e, p or o tag.")
     for tag in tags:
         if tag.startswith("inferred"):
             if not tag.removeprefix("inferred").removeprefix(":").strip():
@@ -198,6 +210,7 @@ def _check_sentence(
                 )
         elif tag.startswith("e:"):
             source, _, ref = tag[2:].partition(":")
+            source, ref = _unescape(source), _unescape(ref)
             if not source or not ref or not _in_index(conn, source, ref):
                 add(
                     "EV-3",
@@ -205,7 +218,7 @@ def _check_sentence(
                     "Run facts evidence index, or fix the tag.",
                 )
         elif tag.startswith("p:"):
-            if not _path_exists(root, tag[2:]):
+            if not _path_exists(root, _unescape(tag[2:])):
                 add("EV-4", f"path does not exist: [{tag}]. Fix the path.")
         elif tag not in owners:
             add(

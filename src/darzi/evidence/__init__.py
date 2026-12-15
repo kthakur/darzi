@@ -39,9 +39,23 @@ class Item:
 
 @dataclass(frozen=True)
 class ReadResult:
-    """The result of one reader: the items, and one (path, reason) per error."""
+    """The result of one reader: the items, and one (path, reason) per error.
+
+    `failed` is True when the source failed as a whole (a wrong kind, a
+    missing folder, a git that is too old): the reader read nothing, and the
+    index keeps the old rows of the source. `skipped` names the folders (git
+    repos) that the reader refused or could not read: the index keeps their
+    old rows.
+    """
 
     items: list[Item] = field(default_factory=lambda: list[Item]())
     errors: list[tuple[str, str]] = field(
         default_factory=lambda: list[tuple[str, str]]()
     )
+    failed: bool = False
+    skipped: list[str] = field(default_factory=lambda: list[str]())
+
+
+def source_failed(where: str, reason: str) -> ReadResult:
+    """Return the result of a source that failed as a whole: one error entry."""
+    return ReadResult(errors=[(where, reason)], failed=True)

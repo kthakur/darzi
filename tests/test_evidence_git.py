@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from darzi.evidence import Item, ReadResult
+from darzi.evidence import read_git as read_git_module
 from darzi.evidence.config import HoldRule, SourceConfig, SourceKind
 from darzi.evidence.read_git import GIT, read_git
 from darzi.evidence.rules import Decision
@@ -187,10 +188,22 @@ def test_failed_git_log_is_one_error(tmp_path: Path) -> None:
     assert "git log failed" in res.errors[0][1]
 
 
+def test_failed_or_refused_repos_are_skipped_not_failed(tmp_path: Path) -> None:
+    acme(tmp_path)
+    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    (tmp_path / "notes").mkdir()
+    res = read(tmp_path)
+    assert res.failed is False
+    assert res.skipped == ["broken", "notes"]
+    for _, reason in res.errors:
+        assert "Fix the repo, or take it out of include." in reason
+
+
 def test_missing_source_folder_is_one_error(tmp_path: Path) -> None:
     res = read(tmp_path / "absent")
     assert res.items == []
     assert len(res.errors) == 1 and "does not exist" in res.errors[0][1]
+    assert res.failed is True
 
 
 def test_source_of_another_kind_is_one_error(tmp_path: Path) -> None:
@@ -198,6 +211,35 @@ def test_source_of_another_kind_is_one_error(tmp_path: Path) -> None:
     res = read_git(source(tmp_path, kind="mail"), (), (), 100)
     assert res.items == []
     assert len(res.errors) == 1 and "git-test" in res.errors[0][1]
+    assert res.failed is True
+
+
+def test_commit_with_the_record_separator_is_read(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    first = commit(repo, "a.txt", "real subject\n\n\x1edeadbeef hidden part")
+    second = commit(repo, "b.txt", "Plain change", author=("Test\x1eName", OWNER))
+    res = read(tmp_path)
+    assert res.errors == []
+    items = {i.ref: i for i in res.items}
+    assert set(items) == {f"acme@{first}", f"acme@{second}"}
+    assert items[f"acme@{first}"].title == "real subject"
+    assert "hidden part" in items[f"acme@{first}"].text
+    assert "a.txt" in items[f"acme@{first}"].text
+
+
+def test_unreadable_commit_record_is_one_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init(tmp_path / "acme")
+
+    def short_log(gitdir: Path, repo: Path) -> str:
+        return "\x1eabc\x00x"
+
+    monkeypatch.setattr(read_git_module, "_log", short_log)
+    res = read(tmp_path)
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["acme"]
+    assert "cannot be read" in res.errors[0][1]
 
 
 def test_text_is_cut_to_the_limit(tmp_path: Path) -> None:

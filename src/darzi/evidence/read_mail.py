@@ -12,6 +12,7 @@ import email
 import email.policy
 import fnmatch
 import os
+import stat
 from collections.abc import Sequence
 from datetime import UTC
 from email.message import EmailMessage, MIMEPart
@@ -19,43 +20,90 @@ from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
-from darzi.evidence import Item, ReadResult
+from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
+from darzi.evidence.extract import ExtractError, read_bytes
 from darzi.evidence.rules import Decision, apply, match_rule
 from darzi.paths import is_dir
 
 MBOX_SUFFIX = ".mbox"
 EMLX_SUFFIX = ".emlx"
+FIX_FILE = "Fix or remove the file."
+FIX_LINK = "Put the real file or folder there in place of the link."
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY
 
 
 class _BadEmlx(Exception):
     """An `.emlx` file that the reader cannot read."""
 
 
-def _mail_files(root: Path, errors: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Return (folder, relative path) of each `.emlx` file under `root`, sorted.
+def _mbox_folder(rel: PurePosixPath) -> str | None:
+    """Return the nearest `.mbox` folder at or above `rel`, or None."""
+    parts = rel.parts
+    mbox = [i for i, p in enumerate(parts) if p.endswith(MBOX_SUFFIX)]
+    if not mbox:
+        return None
+    return PurePosixPath(*parts[: mbox[-1] + 1]).as_posix()
+
+
+def _included(folder: str, here: str, include: Sequence[str]) -> bool:
+    """Return True when a glob in `include` matches `folder` or `here`.
+
+    `folder` is the `.mbox` folder of a mail file and `here` is the folder
+    that holds the file. So `Acme.mbox/*` reads the nested layout
+    (`Acme.mbox/INBOX.mbox/Messages`) and the flat layout
+    (`Acme.mbox/Messages`).
+    """
+    return any(
+        fnmatch.fnmatchcase(folder, glob) or fnmatch.fnmatchcase(here, glob)
+        for glob in include
+    )
+
+
+def _mail_files(
+    root: Path, include: Sequence[str], errors: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """Return (folder, relative path) of each included `.emlx` file, sorted.
 
     The folder is the path of the nearest `.mbox` folder above the file,
     relative to `root`. A file with no `.mbox` folder above it is not mail.
-    The walk does not follow links. A folder that cannot be listed adds one
-    entry to `errors`.
+    The walk does not follow links: a link to a folder in an `.mbox` folder
+    that `include` reads, or a link that is such an `.mbox` folder, adds one
+    entry to `errors`. A folder that cannot be listed adds one entry too.
     """
 
     def unreadable(exc: OSError) -> None:
         where = str(exc.filename) if exc.filename else str(root)
         errors.append(
-            (where, f"The mail folder {where} cannot be read: {exc.strerror}.")
+            (
+                where,
+                f"The mail folder {where} cannot be read: {exc.strerror}. "
+                "Check the permissions of the folder.",
+            )
         )
 
     found: list[tuple[str, str]] = []
     for here, dirs, files in os.walk(root, onerror=unreadable):
         dirs.sort()
         rel = PurePosixPath(Path(here).relative_to(root).as_posix())
-        parts = rel.parts
-        mbox = [i for i, p in enumerate(parts) if p.endswith(MBOX_SUFFIX)]
-        if not mbox:
+        for name in list(dirs):
+            if not os.path.islink(os.path.join(here, name)):
+                continue
+            dirs.remove(name)
+            link = rel / name
+            folder = _mbox_folder(link)
+            if folder is not None and _included(folder, link.as_posix(), include):
+                errors.append(
+                    (
+                        link.as_posix(),
+                        f"The mail folder {link.as_posix()} is a link. The "
+                        f"reader does not follow links. {FIX_LINK}",
+                    )
+                )
+        folder = _mbox_folder(rel)
+        if folder is None or not _included(folder, rel.as_posix(), include):
             continue
-        folder = PurePosixPath(*parts[: mbox[-1] + 1]).as_posix()
         for name in sorted(files):
             if name.endswith(EMLX_SUFFIX):
                 found.append((folder, (rel / name).as_posix()))
@@ -63,17 +111,43 @@ def _mail_files(root: Path, errors: list[tuple[str, str]]) -> list[tuple[str, st
     return found
 
 
-def _included(folder: str, include: Sequence[str]) -> bool:
-    """Return True when `folder` matches one of the globs in `include`."""
-    return any(fnmatch.fnmatchcase(folder, glob) for glob in include)
+def _read_under(root: Path, rel: str) -> bytes:
+    """Return the bytes of the file `rel` under `root`, or raise _BadEmlx.
 
-
-def _message(path: Path) -> EmailMessage:
-    """Return the message of the `.emlx` file `path`, or raise _BadEmlx."""
+    Each folder on the way is opened relative to the one before it, with no
+    link followed. The file must be a regular file of at most MAX_FILE_BYTES;
+    the open does not follow a link and does not wait for a pipe.
+    """
+    *folders, name = rel.split("/")
     try:
-        data = path.read_bytes()
+        fd = os.open(root, _DIR_FLAGS)
     except OSError as exc:
         raise _BadEmlx(f"cannot be read: {exc.strerror}") from exc
+    try:
+        for part in folders:
+            try:
+                next_fd = os.open(part, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                raise _BadEmlx(f"cannot be read: {exc.strerror}") from exc
+            os.close(fd)
+            fd = next_fd
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            raise _BadEmlx(f"cannot be read: {exc.strerror}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise _BadEmlx("is a link. The reader does not follow links")
+        try:
+            return read_bytes(name, dir_fd=fd)
+        except ExtractError as exc:
+            raise _BadEmlx(str(exc)) from exc
+    finally:
+        os.close(fd)
+
+
+def _message(root: Path, rel: str) -> EmailMessage:
+    """Return the message of the `.emlx` file `rel`, or raise _BadEmlx."""
+    data = _read_under(root, rel)
     first, newline, rest = data.partition(b"\n")
     count = first.strip()
     if not newline or not count.isdigit():
@@ -284,25 +358,25 @@ def read_mail(
     file that the reader cannot read is one error entry. The text of an item
     goes into the item only through the owner's decisions (`apply`).
     """
-    result = ReadResult()
+    where = str(src.path)
     if src.kind != "mail":
-        where = str(src.path)
-        result.errors.append(
-            (where, f"The source {src.id} is of kind {src.kind}, not mail.")
+        return source_failed(
+            where,
+            f"The source {src.id} is of kind {src.kind}, not mail. "
+            "Fix the kind in facts.toml.",
         )
-        return result
     if not is_dir(src.path):
-        where = str(src.path)
-        result.errors.append(
-            (where, f"The mail folder {where} does not exist. Fix the source path.")
+        return source_failed(
+            where, f"The mail folder {where} does not exist. Fix the source path."
         )
-        return result
+    result = ReadResult()
     owners = frozenset(a.lower() for a in src.owner_addresses)
     taken: set[str] = set()
     closed = [r for r in rules if r.never_open]
-    for folder, rel in _mail_files(src.path, result.errors):
-        if not _included(folder, src.include):
-            continue
+    # The source path is the owner's setting: a link there is followed one
+    # time. Under it, no link is followed.
+    root = src.path.resolve()
+    for folder, rel in _mail_files(root, src.include, result.errors):
         rule = match_rule(closed, {"folder": folder, "name": PurePosixPath(rel).name})
         if rule is not None:
             item = _unopened(src, folder, rel, _unique_ref(rel, taken))
@@ -311,14 +385,18 @@ def read_mail(
                 result.items.append(kept)
             continue
         try:
-            msg = _message(src.path / rel)
+            msg = _message(root, rel)
             item, fields = _item(src, folder, rel, msg, owners, text_limit)
         except _BadEmlx as exc:
-            result.errors.append((rel, f"The mail file {rel} {exc}."))
+            result.errors.append((rel, f"The mail file {rel} {exc}. {FIX_FILE}"))
             continue
         except Exception as exc:  # noqa: BLE001 - one bad mail is one error
             result.errors.append(
-                (rel, f"The mail file {rel} cannot be parsed: {type(exc).__name__}.")
+                (
+                    rel,
+                    f"The mail file {rel} cannot be parsed: "
+                    f"{type(exc).__name__}. {FIX_FILE}",
+                )
             )
             continue
         item = dataclasses.replace(item, ref=_unique_ref(item.ref, taken))

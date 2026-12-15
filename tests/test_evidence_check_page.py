@@ -55,7 +55,9 @@ def test_check_page_findings(tmp_path: Path, conn: sqlite3.Connection) -> None:
         "## Owner statements\n\n- o1 (2026-01-01): yes\n"
     )
     kinds = messages(tmp_path, conn, page)
-    assert kinds == ["sentence has no evidence tag: 'I met Acme.'"]
+    assert kinds == [
+        "sentence has no evidence tag: 'I met Acme.'. Add an e, p or o tag."
+    ]
 
 
 def test_check_page_unresolved_tags(tmp_path: Path, conn: sqlite3.Connection) -> None:
@@ -108,7 +110,7 @@ def test_inferred_alone_is_not_evidence(
 ) -> None:
     page = "## What I did\n\nThe team liked it. [inferred: it was used]\n"
     assert messages(tmp_path, conn, page) == [
-        "sentence has no evidence tag: 'The team liked it.'"
+        "sentence has no evidence tag: 'The team liked it.'. Add an e, p or o tag."
     ]
 
 
@@ -117,7 +119,7 @@ def test_text_without_full_stop_is_a_sentence(
 ) -> None:
     page = "## What I did\n\nI led the work\n"
     assert messages(tmp_path, conn, page) == [
-        "sentence has no evidence tag: 'I led the work'"
+        "sentence has no evidence tag: 'I led the work'. Add an e, p or o tag."
     ]
 
 
@@ -149,6 +151,42 @@ def test_finding_location_is_page_and_line(
     [finding] = check_page(page, conn, tmp_path)
     assert finding.location == f"{page}:4"
     assert finding.severity == "error"
+
+
+def test_escaped_brackets_in_a_tag_name_a_ref(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    replace_source(conn, "mail-test", [mail("a[1].txt"), mail("b\\c"), mail("m1")])
+    (tmp_path / "x[2].txt").write_text("synthetic", encoding="utf-8")
+    page = (
+        "## What I did\n\n"
+        "I wrote the list. [e:mail-test:a\\[1\\].txt]\n"
+        "I wrote the note. [e:mail-test:b\\\\c]\n"
+        "I kept a file. [p:x\\[2\\].txt]\n"
+    )
+    assert messages(tmp_path, conn, page) == []
+
+
+def test_unescaped_bracket_in_a_tag_is_not_a_tag(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    replace_source(conn, "mail-test", [mail("a[1].txt")])
+    page = "## What I did\n\nI wrote the list. [e:mail-test:a[1].txt]\n"
+    fix = "Add an e, p or o tag."
+    assert messages(tmp_path, conn, page) == [
+        f"sentence has no evidence tag: 'I wrote the list.'. {fix}",
+        f"sentence has no evidence tag: '[e:mail-test:a[1].txt]'. {fix}",
+    ]
+
+
+def test_escaped_tag_with_a_ref_not_in_the_index(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    page = "## What I did\n\nI wrote the list. [e:mail-test:a\\[9\\].txt]\n"
+    assert messages(tmp_path, conn, page) == [
+        "evidence tag is not in the index: [e:mail-test:a\\[9\\].txt]. "
+        "Run facts evidence index, or fix the tag."
+    ]
 
 
 def test_page_that_cannot_be_read(tmp_path: Path, conn: sqlite3.Connection) -> None:

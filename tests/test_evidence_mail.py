@@ -6,9 +6,14 @@ with `.emlx` files from example.com senders.
 
 from __future__ import annotations
 
+import os
+import tomllib
 from pathlib import Path
 
+import pytest
+
 from darzi.evidence import Item, ReadResult
+from darzi.evidence import extract as extract_module
 from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.read_mail import read_mail
 from darzi.evidence.rules import Decision
@@ -128,6 +133,104 @@ def test_include_glob_reads_nested_folders(tmp_path: Path) -> None:
         ("m1@example.com", "Acme.mbox/INBOX.mbox"),
         ("m2@example.com", "Acme.mbox/Sent.mbox"),
     ]
+
+
+def spec_include() -> tuple[str, ...]:
+    """Return the `include` of the mail source in the SPEC section 16 example."""
+    spec = (Path(__file__).parents[1] / "docs" / "SPEC.md").read_text("utf-8")
+    line = 'include = ["Acme.mbox/*"]'
+    assert line in spec
+    return tuple(tomllib.loads(line)["include"])
+
+
+def test_spec_include_reads_a_flat_mbox(tmp_path: Path) -> None:
+    put(tmp_path, "Acme.mbox", "1.emlx", emlx(message()))
+    item = only(read(tmp_path, *spec_include()))
+    assert item.ref == "m1@example.com"
+    assert item.folder == "Acme.mbox"
+    assert item.path == "Acme.mbox/Messages/1.emlx"
+
+
+def test_spec_include_reads_a_nested_mbox(tmp_path: Path) -> None:
+    put(tmp_path, "Acme.mbox/INBOX.mbox", "1.emlx", emlx(message()))
+    assert only(read(tmp_path, *spec_include())).folder == "Acme.mbox/INBOX.mbox"
+
+
+def test_spec_include_does_not_read_another_mbox(tmp_path: Path) -> None:
+    put(tmp_path, "Other.mbox", "1.emlx", emlx(message()))
+    assert read(tmp_path, *spec_include()) == ReadResult()
+
+
+# --- hostile mail files ---------------------------------------------------------
+
+
+def test_linked_mail_file_is_refused_and_not_read(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.emlx"
+    outside.write_bytes(emlx(message(body="outside secret")))
+    root = tmp_path / "mail"
+    box = root / "Acme.mbox" / "INBOX.mbox" / "Messages"
+    box.mkdir(parents=True)
+    (box / "1.emlx").symlink_to(outside)
+    res = read(root)
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["Acme.mbox/INBOX.mbox/Messages/1.emlx"]
+    assert "link" in res.errors[0][1]
+
+
+def test_linked_mail_folder_is_refused_and_not_walked(tmp_path: Path) -> None:
+    put(tmp_path, "outside", "1.emlx", emlx(message(body="outside secret")))
+    root = tmp_path / "mail"
+    (root / "Acme.mbox").mkdir(parents=True)
+    (root / "Acme.mbox" / "INBOX.mbox").symlink_to(tmp_path / "outside")
+    res = read(root, "Acme.mbox/*")
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["Acme.mbox/INBOX.mbox"]
+    assert "link" in res.errors[0][1]
+
+
+def test_never_open_is_checked_on_the_real_folder(tmp_path: Path) -> None:
+    secrets = HoldRule("credentials", ("passwords",), ("folder",), True)
+    put(tmp_path, "real/Passwords.mbox", "1.emlx", emlx(message()))
+    root = tmp_path / "mail"
+    (root / "Acme.mbox").mkdir(parents=True)
+    (root / "Acme.mbox" / "Work.mbox").symlink_to(tmp_path / "real/Passwords.mbox")
+    res = read(root, "Acme.mbox/*", rules=(secrets,))
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["Acme.mbox/Work.mbox"]
+
+
+def test_mail_fifo_is_refused_without_a_hang(tmp_path: Path) -> None:
+    box = tmp_path / "Acme.mbox" / "INBOX.mbox" / "Messages"
+    box.mkdir(parents=True)
+    os.mkfifo(box / "1.emlx")
+    res = read(tmp_path)
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["Acme.mbox/INBOX.mbox/Messages/1.emlx"]
+    assert "not a regular file" in res.errors[0][1]
+
+
+def test_too_large_mail_file_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small = emlx(message())
+    monkeypatch.setattr(extract_module, "MAX_FILE_BYTES", len(small))
+    put(tmp_path, "Acme.mbox/INBOX.mbox", "1.emlx", small)
+    big = emlx(message(msgid="<m2@example.com>", body="x" * 50))
+    put(tmp_path, "Acme.mbox/INBOX.mbox", "2.emlx", big)
+    res = read(tmp_path)
+    assert [i.ref for i in res.items] == ["m1@example.com"]
+    assert [p for p, _ in res.errors] == ["Acme.mbox/INBOX.mbox/Messages/2.emlx"]
+    assert "too large" in res.errors[0][1]
+    assert res.errors[0][1].endswith("Fix or remove the file.")
+
+
+def test_error_entries_say_how_to_correct(tmp_path: Path) -> None:
+    put(tmp_path, "Acme.mbox/INBOX.mbox", "1.emlx", b"not a mail file")
+    (reason,) = [r for _, r in read(tmp_path).errors]
+    assert reason.endswith("Fix or remove the file.")
+    src = SourceConfig("git-test", "git", tmp_path, ("Acme.mbox/*",), ())
+    (reason,) = [r for _, r in read_mail(src, (), (), 100).errors]
+    assert reason.endswith("Fix the kind in facts.toml.")
 
 
 def mime(subject: str, parts: list[tuple[str, str, bytes]]) -> bytes:

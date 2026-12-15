@@ -9,7 +9,12 @@ from typing import Any
 import pytest
 
 from darzi.evidence import Item, ReadResult
-from darzi.evidence.store import open_index, replace_source, search
+from darzi.evidence.store import (
+    open_index,
+    replace_source,
+    rows_of_folders,
+    search,
+)
 from darzi.facts.repo import InputError
 
 
@@ -113,6 +118,38 @@ def test_index_below_a_git_repo_is_refused(tmp_path: Path) -> None:
     with pytest.raises(InputError, match="outside every git repo"):
         open_index(tmp_path / "a" / "b" / "e.db")
     assert not (tmp_path / "a").exists()
+
+
+def test_index_through_a_link_into_a_git_repo_is_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "sub").mkdir()
+    (tmp_path / "out").mkdir()
+    link = tmp_path / "out" / "link"
+    link.symlink_to(repo / "sub")
+    with pytest.raises(InputError, match="outside every git repo"):
+        open_index(link / "e.db")
+    assert not (repo / "sub" / "e.db").exists()
+
+
+def test_write_error_says_how_to_correct(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    conn.close()
+    with pytest.raises(InputError, match="Check the free disk space"):
+        replace_source(conn, "mail-test", [make_item(ref="m1")])
+
+
+def test_rows_of_folders_returns_the_old_rows(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    items = [
+        make_item(ref="a@1", folder="acme"),
+        make_item(ref="b@1", folder="other", status="held", text=""),
+        make_item(ref="c@1", folder="third"),
+    ]
+    replace_source(conn, "mail-test", items)
+    kept = rows_of_folders(conn, "mail-test", ["acme", "other"])
+    assert kept == items[:2]
+    assert rows_of_folders(conn, "mail-test", []) == []
 
 
 def test_index_folder_is_made(tmp_path: Path) -> None:

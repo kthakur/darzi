@@ -196,8 +196,9 @@ The agent reads the full steps with `facts workflow apply`.
 
 ## Commands
 
-Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
-1 = errors found, 2 = invalid input.
+Each command accepts `--repo PATH`. Each command also accepts `--json`, except
+the `facts evidence` commands: of these, only `facts evidence search` has
+`--json`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid input.
 
 | Command | What it does |
 |---|---|
@@ -229,7 +230,8 @@ The evidence index is a local, private search index of your own work archives
 of `facts.toml`. The index file must be outside every git repo.
 
 - `facts evidence index SOURCE_ID` reads one source and replaces its rows.
-- `facts evidence held` lists the items that a hold rule keeps back.
+- `facts evidence held` lists the items that a hold rule keeps back, with the
+  ref of each example for `decide --ref`.
 - `facts evidence decide SOURCE_ID RULE read|metadata|drop` records your decision.
   The tool never decides. The next `index` follows your decisions.
 - `facts evidence search QUERY` searches the index (read only).

@@ -6,7 +6,7 @@ outside every git repo.
 """
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -83,9 +83,11 @@ def open_index(path: Path) -> sqlite3.Connection:
     """Open the index file `path`; make it and its tables when they are absent.
 
     Raises InputError when the file is inside a git repo: a folder at or above
-    the folder of the file holds `.git`. Then the function makes no file.
+    the folder of the file, with its links resolved, holds `.git`. Then the
+    function makes no file.
     """
-    target = path.expanduser().absolute()
+    # Links are resolved first: a link must not lead the index into a repo.
+    target = path.expanduser().resolve()
     repo = _git_repo_above(target.parent)
     if repo is not None:
         raise InputError(
@@ -154,8 +156,32 @@ def replace_source(conn: sqlite3.Connection, source: str, items: Iterable[Item])
                         "Each item of a source needs its own ref."
                     ) from exc
     except sqlite3.Error as exc:
-        raise InputError(f"The evidence index cannot be written: {exc}.") from exc
+        raise InputError(
+            f"The evidence index cannot be written: {exc}. "
+            "Check the free disk space and the permissions of the index file."
+        ) from exc
     return len(rows)
+
+
+def rows_of_folders(
+    conn: sqlite3.Connection, source: str, folders: Sequence[str]
+) -> list[Item]:
+    """Return the rows of `source` whose `folder` is in `folders`, by ref."""
+    if not folders:
+        return []
+    marks = ", ".join("?" for _ in folders)
+    try:
+        rows = conn.execute(
+            f"SELECT {', '.join(COLUMNS)} FROM items "
+            f"WHERE source = ? AND folder IN ({marks}) ORDER BY ref",
+            [source, *folders],
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise InputError(
+            f"The evidence index cannot be read: {exc}. "
+            "Check the permissions of the index file."
+        ) from exc
+    return [_item(tuple(r)) for r in rows]
 
 
 def _item(row: tuple[Any, ...]) -> Item:
