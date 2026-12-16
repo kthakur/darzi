@@ -5,6 +5,8 @@ after `submitted` (docs/SPEC.md sections 6, 8 and 11). The commit holds only
 the files of the run folder. The command refuses, before it changes the git
 index, when other work is staged or changed, when a file is named
 `answers.yaml`, or when the data root is not the top folder of a git work tree.
+An unstaged change in another run folder is not other work (W-16): a batch of
+runs commits one run at a time.
 
 darzi starts git by its fixed path, with a list of arguments and no shell. The
 environment of git has no `GIT_*` variable, so that no variable can point the
@@ -176,8 +178,19 @@ def _under(path: str, rel: str) -> bool:
     return path == rel or path.startswith(rel + "/")
 
 
+def _in_a_run(path: str) -> bool:
+    """Return True when `path` is in a run folder `applications/<run>/`."""
+    parts = path.split("/")
+    return len(parts) >= 3 and parts[0] == APPLICATIONS and parts[1] != ""
+
+
 def _refuse_other_changes(repo: Path, rel: str) -> None:
-    """Refuse other staged or changed work, and each file named answers.yaml."""
+    """Refuse other work, and each file named answers.yaml.
+
+    An unstaged change in another run folder is permitted (W-16): `git commit
+    -- RUN` does not take it, and it stays in the work tree. A path that is
+    staged outside `RUN` is refused, also in another run folder.
+    """
     for code, paths in _status_paths(repo):
         for path in paths:
             if path.rsplit("/", 1)[-1] == ANSWERS:
@@ -188,11 +201,18 @@ def _refuse_other_changes(repo: Path, rel: str) -> None:
         if code == "??":
             continue
         outside = [p for p in paths if not _under(p, rel)]
-        if outside:
+        not_runs = [p for p in outside if not _in_a_run(p)]
+        if not_runs:
             raise InputError(
-                f"{outside[0]} is staged or changed, and it is not in {rel}. "
+                f"{not_runs[0]} is staged or changed, and it is not in {rel}. "
                 "commit-run commits only the run folder. Commit or undo the "
                 "other change first."
+            )
+        if outside and code[0] != " ":
+            raise InputError(
+                f"{outside[0]} is staged, and it is not in {rel}. commit-run "
+                "commits only the run folder. Commit that run with commit-run, "
+                "or unstage the path, first."
             )
 
 
