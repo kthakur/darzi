@@ -1283,6 +1283,29 @@ def test_a_foreground_serve_to_the_port_is_ok(ps: PasskeySetup) -> None:
     assert ps.doctor()["Tailscale Serve"].status == OK
 
 
+def _web(handler: dict[str, str]) -> dict[str, Any]:
+    return {"Web": {f"{RP_ID}:443": {"Handlers": {"/": handler}}}}
+
+
+def test_a_foreground_text_before_a_background_proxy_fails(ps: PasskeySetup) -> None:
+    # Tailscale reads the foreground configs before the background one, so it
+    # serves the foreground Text, not the background Proxy.
+    config = _web({"Proxy": f"http://127.0.0.1:{ps.port}"})
+    config["Foreground"] = {"s1": _web({"Text": "hello"})}
+    ps.base.answers["tailscale"] = (0, json.dumps(config), "")
+    assert ps.doctor()["Tailscale Serve"].status == FAIL
+    assert doctor.serve_forward(config, RP_ID)[0] == "other"
+
+
+def test_a_foreground_proxy_before_a_background_text_is_ok(ps: PasskeySetup) -> None:
+    proxy = f"http://127.0.0.1:{ps.port}"
+    config = _web({"Text": "hello"})
+    config["Foreground"] = {"s1": _web({"Proxy": proxy})}
+    ps.base.answers["tailscale"] = (0, json.dumps(config), "")
+    assert ps.doctor()["Tailscale Serve"].status == OK
+    assert doctor.serve_forward(config, RP_ID) == ("proxy", proxy)
+
+
 @pytest.mark.parametrize(
     "proxy",
     [
