@@ -85,8 +85,29 @@ def public_copy(master: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]
     return {"schema_version": PUBLIC_SCHEMA_VERSION, **data}
 
 
-def _excluded(item: dict[str, Any]) -> bool:
-    return "all" in (item.get("exclude_from") or [])
+def portfolio_copy(public: dict[str, Any]) -> dict[str, Any]:
+    """Return the public copy without each item with `exclude_from: [portfolio]`.
+
+    For a portfolio site. Roles, projects and bullets with `portfolio` in
+    `exclude_from` are left out. The public copy itself keeps them, because a
+    résumé may still use them.
+    """
+    data = copy.deepcopy(public)
+    for section in ENTRY_SECTIONS:
+        kept: list[dict[str, Any]] = []
+        for entry in data.get(section) or []:
+            if _excluded(entry, "portfolio"):
+                continue
+            entry["bullets"] = [
+                b for b in entry.get("bullets") or [] if not _excluded(b, "portfolio")
+            ]
+            kept.append(entry)
+        data[section] = kept
+    return data
+
+
+def _excluded(item: dict[str, Any], value: str = "all") -> bool:
+    return value in (item.get("exclude_from") or [])
 
 
 def strings(node: Any, path: str = "") -> Iterator[tuple[str, str]]:

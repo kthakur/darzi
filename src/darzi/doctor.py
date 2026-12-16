@@ -833,12 +833,15 @@ def _web_entries(config: dict[str, Any]) -> list[tuple[str, Any]]:
     """Return the (host:port, web settings) pairs of a Tailscale Serve config.
 
     The background settings are under "Web"; the settings of each foreground
-    `tailscale serve` are under "Foreground" -> <session> -> "Web".
+    `tailscale serve` are under "Foreground" -> <session> -> "Web". The
+    foreground configs come first and the background config last, in the order
+    that Tailscale reads them (`ServeConfigView.FindWeb` in `ipn/serve.go`).
     """
-    configs: list[Any] = [config]
+    configs: list[Any] = []
     foreground: Any = config.get("Foreground")
     if isinstance(foreground, dict):
         configs += list(foreground.values())  # pyright: ignore[reportUnknownArgumentType]
+    configs.append(config)
     pairs: list[tuple[str, Any]] = []
     for one in configs:
         web: Any = one.get("Web") if isinstance(one, dict) else None

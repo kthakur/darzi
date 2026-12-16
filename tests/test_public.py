@@ -311,6 +311,66 @@ def test_cli_public_refuses_a_leak(
     assert "private data" in captured.err
 
 
+def _mark_portfolio(master: dict[str, Any]) -> None:
+    """Mark one role, one project and one bullet of another role as portfolio."""
+    master["roles"][1]["exclude_from"] = ["portfolio"]
+    master["projects"][0]["exclude_from"] = ["portfolio"]
+    _bullet(master, "acme-accessibility")["exclude_from"] = ["portfolio"]
+
+
+def _ids(data: dict[str, Any]) -> tuple[set[str], set[str]]:
+    entries = {e["id"] for e in data["roles"] + data["projects"]}
+    bullets = {b["id"] for e in data["roles"] + data["projects"] for b in e["bullets"]}
+    return entries, bullets
+
+
+def test_cli_public_portfolio_leaves_out_portfolio_items(
+    make_repo: Callable[[Any], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    master = copy.deepcopy(MASTER)
+    _mark_portfolio(master)
+    repo = make_repo(master)
+    assert main(["public", "--portfolio", "--repo", str(repo)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    entries, bullets = _ids(data)
+    assert "globex" not in entries and "plant-app" not in entries
+    assert "acme-accessibility" not in bullets
+    assert "acme" in entries and "acme-checkout" in bullets
+    assert privacy_findings(data, RULES) == []
+
+
+def test_cli_public_keeps_portfolio_items(
+    make_repo: Callable[[Any], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    master = copy.deepcopy(MASTER)
+    _mark_portfolio(master)
+    repo = make_repo(master)
+    assert main(["public", "--repo", str(repo)]) == 0
+    entries, bullets = _ids(json.loads(capsys.readouterr().out))
+    assert {"globex", "plant-app"} <= entries
+    assert "acme-accessibility" in bullets
+
+
+def test_public_copy_keeps_portfolio_items() -> None:
+    master = copy.deepcopy(MASTER)
+    _mark_portfolio(master)
+    entries, bullets = _ids(public_copy(master, RULES))
+    assert (entries, bullets) == _ids(public_copy(MASTER, RULES))
+
+
+def test_cli_public_portfolio_refuses_a_leak(
+    make_repo: Callable[[Any], Path],
+    master: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    master["roles"][0]["bullets"][0]["text"] = "Email someone@example.org for details."
+    repo = make_repo(master)
+    assert main(["public", "--portfolio", "--repo", str(repo)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "private data" in captured.err
+
+
 def test_cli_query_refuses_a_leak(
     make_repo: Callable[[Any], Path],
     master: dict[str, Any],

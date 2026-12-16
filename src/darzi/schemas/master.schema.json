@@ -112,12 +112,13 @@
       ]
     },
     "exclude_from": {
-      "description": "Variant types that must leave the item out.",
+      "description": "Variant types that must leave the item out. 'all' leaves it out of each output; 'portfolio' leaves it out of the portfolio copy only.",
       "type": "array",
       "items": {
         "enum": [
           "corporate-tech",
-          "all"
+          "all",
+          "portfolio"
         ]
       }
     },

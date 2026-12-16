@@ -1,8 +1,8 @@
 """The evidence index: one SQLite file with an FTS5 table (docs/SPEC.md section 16).
 
 The FTS5 table `items_fts` uses `content='items'`, so that Datasette shows a
-search box. Triggers keep it in step with `items`. The index file must be
-outside every git repo.
+search box. Triggers keep it in step with `items`; a `held` row has no title
+and no people in `items_fts`. The index file must be outside every git repo.
 """
 
 import sqlite3
@@ -55,20 +55,47 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
     title, people, text, content='items', content_rowid='rowid'
 );
-CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
-    INSERT INTO items_fts(rowid, title, people, text)
-    VALUES (new.rowid, new.title, new.people, new.text);
+"""
+
+# The values that a row puts into `items_fts`: a `held` row has no title and
+# no people there, so a search does not find it by the text that the hold
+# rule caught. The 'delete' of a row must give the same values as its insert.
+_NEW = (
+    "new.rowid, CASE WHEN new.status = 'held' THEN '' ELSE new.title END, "
+    "CASE WHEN new.status = 'held' THEN '' ELSE new.people END, new.text"
+)
+_OLD = _NEW.replace("new.", "old.")
+
+_TRIGGERS = f"""
+CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, people, text) VALUES ({_NEW});
 END;
-CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+CREATE TRIGGER items_ad AFTER DELETE ON items BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, people, text)
-    VALUES ('delete', old.rowid, old.title, old.people, old.text);
+    VALUES ('delete', {_OLD});
 END;
-CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+CREATE TRIGGER items_au AFTER UPDATE ON items BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, people, text)
-    VALUES ('delete', old.rowid, old.title, old.people, old.text);
-    INSERT INTO items_fts(rowid, title, people, text)
-    VALUES (new.rowid, new.title, new.people, new.text);
+    VALUES ('delete', {_OLD});
+    INSERT INTO items_fts(rowid, title, people, text) VALUES ({_NEW});
 END;
+"""
+
+# The version of the triggers, in `PRAGMA user_version`. Version 0 (before
+# #89) put the title and people of a held row into `items_fts`.
+_VERSION = 1
+
+_UPGRADE = f"""
+BEGIN;
+DROP TRIGGER IF EXISTS items_ai;
+DROP TRIGGER IF EXISTS items_ad;
+DROP TRIGGER IF EXISTS items_au;
+{_TRIGGERS}
+INSERT INTO items_fts(items_fts) VALUES ('delete-all');
+INSERT INTO items_fts(rowid, title, people, text)
+    SELECT {_NEW.replace("new.", "")} FROM items;
+PRAGMA user_version = {_VERSION};
+COMMIT;
 """
 
 
@@ -80,8 +107,26 @@ def _git_repo_above(folder: Path) -> Path | None:
     return None
 
 
+def _upgrade(conn: sqlite3.Connection) -> None:
+    """Write the current triggers and fill `items_fts` again, in one transaction.
+
+    A new file gets the same steps on its empty tables. On an error nothing
+    changes.
+    """
+    try:
+        conn.executescript(_UPGRADE)
+    except sqlite3.Error:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def open_index(path: Path) -> sqlite3.Connection:
     """Open the index file `path`; make it and its tables when they are absent.
+
+    An index of an older version gets the current triggers, and its
+    `items_fts` is filled again from `items`, so that no held row keeps its
+    title or people there.
 
     Raises InputError when the file is inside a git repo: a folder at or above
     the folder of the file, with its links resolved, holds `.git`. Then the
@@ -100,6 +145,8 @@ def open_index(path: Path) -> sqlite3.Connection:
         target.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(target)
         conn.executescript(_SCHEMA)
+        if conn.execute("PRAGMA user_version").fetchone()[0] < _VERSION:
+            _upgrade(conn)
     except (OSError, sqlite3.Error) as exc:
         raise InputError(
             f"The evidence index {target} cannot be opened: {exc}. "
@@ -276,9 +323,12 @@ def search(
     `date_from` and `date_to` are the start of an ISO date, for example
     "2026-02": an item matches when its date starts with a value from
     `date_from` to `date_to`, both included. Raises InputError when `query`
-    is not valid FTS5 search text.
+    is not valid FTS5 search text. A `held` row is never returned: it has no
+    text, and its title and people are not searchable. The status test also
+    covers a read-only index of an older version, which `open_index` did not
+    upgrade yet.
     """
-    where = ["items_fts MATCH ?"]
+    where = ["items_fts MATCH ?", "items.status != 'held'"]
     args: list[Any] = [query]
     if source is not None:
         where.append("items.source = ?")

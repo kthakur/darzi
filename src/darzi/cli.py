@@ -34,7 +34,12 @@ from darzi.facts.check import (
 from darzi.facts.check_meta import load_open_questions
 from darzi.facts.export import export
 from darzi.facts.fit import FitInvalid, FitRefused, PublicLeak, fit
-from darzi.facts.public import privacy_findings, public_copy, query
+from darzi.facts.public import (
+    portfolio_copy,
+    privacy_findings,
+    public_copy,
+    query,
+)
 from darzi.facts.repo import (
     InputError,
     find_repo,
@@ -133,7 +138,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "validate", parents=[common], help="check master.yaml and rules.yaml"
     )
-    sub.add_parser("public", parents=[common], help="print the public copy as JSON")
+    public_cmd = sub.add_parser(
+        "public", parents=[common], help="print the public copy as JSON"
+    )
+    public_cmd.add_argument(
+        "--portfolio",
+        action="store_true",
+        help="leave out each item with portfolio in exclude_from",
+    )
     check_cmd = sub.add_parser(
         "check", parents=[common], help="check a run folder or a selection"
     )
@@ -289,7 +301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command == "export":
         return _export(args.selection, args.run, args.repo, args.json)
     if command == "public":
-        return _public(args.repo)
+        return _public(args.repo, args.portfolio)
     if command == "query":
         return _query(args.repo, args.tags, args.text, args.json)
     if command == "new-run":
@@ -862,12 +874,14 @@ def _leak_message(leaks: list[Finding]) -> str:
     return f"the public copy holds private data:\n{lines}"
 
 
-def _public(repo_arg: Path | None) -> int:
+def _public(repo_arg: Path | None, portfolio: bool = False) -> int:
     try:
         data, leaks = _public_data(repo_arg)
     except InputError as exc:
         print(f"facts public: {exc}", file=sys.stderr)
         return 2
+    if portfolio:
+        data = portfolio_copy(data)
     if leaks:
         print(f"facts public: {_leak_message(leaks)}", file=sys.stderr)
         return 1

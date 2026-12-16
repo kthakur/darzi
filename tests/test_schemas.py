@@ -80,6 +80,29 @@ def test_broken_file_fails(file: str, schema_name: str, change: Change) -> None:
     assert errors(data, schema_name) != []
 
 
+PORTFOLIO_TARGETS: list[tuple[str, Change]] = [
+    ("role", lambda d: d["roles"][0].update(exclude_from=["portfolio"])),
+    ("project", lambda d: d["projects"][0].update(exclude_from=["portfolio"])),
+    (
+        "bullet",
+        lambda d: d["roles"][0]["bullets"][0].update(exclude_from=["portfolio"]),
+    ),
+]
+
+
+@pytest.mark.parametrize(("target", "change"), PORTFOLIO_TARGETS)
+def test_master_accepts_portfolio_in_exclude_from(target: str, change: Change) -> None:
+    data = copy.deepcopy(load("master.yaml"))
+    change(data)
+    assert errors(data, MASTER) == [], target
+
+
+def test_master_refuses_an_unknown_exclude_from_value() -> None:
+    data = copy.deepcopy(load("master.yaml"))
+    data["roles"][0]["exclude_from"] = ["website"]
+    assert errors(data, MASTER) != []
+
+
 def _descriptions(node: Any) -> list[str]:
     found: list[str] = []
     if isinstance(node, dict):

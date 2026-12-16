@@ -55,7 +55,8 @@ line says. Do not try to correct the set-up yourself.
   where a step says so. Then run `git push` if the owner wants the run on
   the remote. Commit a run folder only with `facts commit-run`. If it
   refuses, stop and tell the owner what the line says. Do not commit by
-  hand, and do not change other files to make it pass.
+  hand, and do not change other files to make it pass. For a batch of runs,
+  commit one run at a time: unstaged changes in the other run folders stay.
 
 ## Steps
 

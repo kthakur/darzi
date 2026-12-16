@@ -171,6 +171,55 @@ def test_no_change(root: Path, capsys: Capture) -> None:
     assert _state(root) == before
 
 
+def _second_run(root: Path) -> str:
+    """Make and commit a second run folder. Return its path relative to root."""
+    other = root / "applications" / "2026-12-02-acme-writer"
+    other.mkdir()
+    (other / "job.md").write_text("# Writer\n\nAcme needs a writer.\n", "utf-8")
+    (other / "run.yaml").write_text(RUN_YAML, encoding="utf-8")
+    rel = f"applications/{other.name}"
+    assert _commit(root, rel) == 0
+    return rel
+
+
+def test_batch_of_runs_commits_one_run_at_a_time(root: Path) -> None:
+    """W-16: unstaged changes in another run folder do not block a run."""
+    assert _commit(root, NEW_REL) == 0
+    other = _second_run(root)
+    # Each run gets a change after its first commit, as in step 3.
+    for rel in (NEW_REL, other):
+        with (root / rel / "run.yaml").open("a", encoding="utf-8") as f:
+            f.write("apply_url: https://careers.example.com/apply/1\n")
+        (root / rel / "cover_letter.md").write_text("Dear team,\n", "utf-8")
+    index = _index_outside(root, NEW_REL)
+    assert _commit(root, NEW_REL) == 0
+    assert _files_of_head(root) == [f"{NEW_REL}/cover_letter.md", f"{NEW_REL}/run.yaml"]
+    # The other run's changes stay in the work tree, and the index outside
+    # the committed run is the same as before.
+    assert _git(root, "status", "--porcelain") == (
+        f" M {other}/run.yaml\n?? {other}/cover_letter.md\n"
+    )
+    assert _index_outside(root, NEW_REL) == index
+    index = _index_outside(root, other)
+    assert _commit(root, other) == 0
+    assert _files_of_head(root) == [f"{other}/cover_letter.md", f"{other}/run.yaml"]
+    assert _git(root, "status", "--porcelain") == ""
+    assert _index_outside(root, other) == index
+
+
+def _index_outside(root: Path, rel: str) -> list[str]:
+    """The index entries that are not in the run folder `rel`."""
+    lines = _git(root, "ls-files", "-s").splitlines()
+    return [line for line in lines if f"\t{rel}/" not in line]
+
+
+def test_permits_deleted_file_in_other_run(root: Path) -> None:
+    other = _second_run(root)
+    (root / other / "job.md").unlink()
+    assert _commit(root, NEW_REL) == 0
+    assert _git(root, "status", "--porcelain") == f" D {other}/job.md\n"
+
+
 def test_git_variables_do_not_move_the_commit(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -203,6 +252,52 @@ def test_refuses_staged_file_outside(root: Path, capsys: Capture) -> None:
     _git(root, "add", "other.txt")
     err = _refused(root, NEW_REL, capsys, 2)
     assert "other.txt is staged or changed" in err
+
+
+def test_refuses_staged_file_in_other_run(root: Path, capsys: Capture) -> None:
+    other = _second_run(root)
+    capsys.readouterr()
+    with (root / other / "run.yaml").open("a", encoding="utf-8") as f:
+        f.write("apply_url: https://careers.example.com/apply/2\n")
+    _git(root, "add", f"{other}/run.yaml")
+    err = _refused(root, NEW_REL, capsys, 2)
+    assert f"{other}/run.yaml is staged, and it is not in {NEW_REL}" in err
+
+
+def test_refuses_staged_new_file_in_other_run(root: Path, capsys: Capture) -> None:
+    other = _second_run(root)
+    capsys.readouterr()
+    (root / other / "notes.md").write_text("staged\n", encoding="utf-8")
+    _git(root, "add", f"{other}/notes.md")
+    err = _refused(root, NEW_REL, capsys, 2)
+    assert f"{other}/notes.md is staged" in err
+
+
+def test_refuses_rename_from_other_run(root: Path, capsys: Capture) -> None:
+    other = _second_run(root)
+    capsys.readouterr()
+    _git(root, "mv", f"{other}/job.md", f"{NEW_REL}/other_job.md")
+    err = _refused(root, NEW_REL, capsys, 2)
+    assert f"{other}/job.md is staged, and it is not in {NEW_REL}" in err
+
+
+def test_refuses_changed_file_directly_in_applications(
+    root: Path, capsys: Capture
+) -> None:
+    (root / "applications" / "README.md").write_text("Runs.\n", encoding="utf-8")
+    _git(root, "add", "applications/README.md")
+    _git(root, "commit", "-q", "-m", "readme")
+    (root / "applications" / "README.md").write_text("Changed.\n", "utf-8")
+    err = _refused(root, NEW_REL, capsys, 2)
+    assert "applications/README.md is staged or changed" in err
+
+
+def test_refuses_answers_in_other_run(root: Path, capsys: Capture) -> None:
+    other = _second_run(root)
+    capsys.readouterr()
+    (root / other / "answers.yaml").write_text("a: 1\n", encoding="utf-8")
+    err = _refused(root, NEW_REL, capsys, 2)
+    assert f"{other}/answers.yaml is a file named answers.yaml" in err
 
 
 def test_refuses_rename_from_outside(root: Path, capsys: Capture) -> None:
