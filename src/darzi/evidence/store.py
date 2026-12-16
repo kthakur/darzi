@@ -6,11 +6,12 @@ outside every git repo.
 """
 
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 from darzi.evidence import Item, ItemKind, ItemStatus
+from darzi.evidence.words import normalize
 from darzi.facts.repo import InputError
 from darzi.paths import exists
 
@@ -112,18 +113,18 @@ def _row(source: str, item: Item) -> tuple[Any, ...]:
         raise ValueError(
             f"The item {item.ref} is of the source {item.source}, not {source}."
         )
-    text = item.text if item.status == "indexed" else ""
+    text = normalize(item.text) if item.status == "indexed" else ""
     return (
         item.source,
         item.kind,
         item.ref,
         item.date,
-        item.title,
-        item.people,
+        normalize(item.title),
+        normalize(item.people),
         item.folder,
         item.path,
         item.thread,
-        item.attachments,
+        normalize(item.attachments),
         int(item.sent_by_owner),
         item.status,
         item.rule,
@@ -132,12 +133,22 @@ def _row(source: str, item: Item) -> tuple[Any, ...]:
     )
 
 
-def replace_source(conn: sqlite3.Connection, source: str, items: Iterable[Item]) -> int:
+def replace_source(
+    conn: sqlite3.Connection,
+    source: str,
+    items: Iterable[Item],
+    *,
+    check: Callable[[sqlite3.Connection], None] | None = None,
+) -> int:
     """Replace all rows of `source` with `items` in one transaction.
 
-    Stores `text` only for an `indexed` item. Returns the count of rows.
-    Raises ValueError for an item of another source, and InputError when two
-    items have the same `ref`. On an error the old rows stay.
+    Stores `text` only for an `indexed` item. The title, people, attachment
+    names and text are stored through `normalize`, the same function that
+    makes the text the hold rules see. `check` (the safety net of the hold
+    rules) runs after the rows are written, in the same transaction: when it
+    raises, nothing changes. Returns the count of rows written. Raises
+    ValueError for an item of another source, and InputError when two items
+    have the same `ref`. On an error the old rows stay.
     """
     rows = [_row(source, item) for item in items]
     marks = ", ".join("?" for _ in COLUMNS)
@@ -155,6 +166,8 @@ def replace_source(conn: sqlite3.Connection, source: str, items: Iterable[Item])
                         f"The source {source} has two items with the ref {row[2]}. "
                         "Each item of a source needs its own ref."
                     ) from exc
+            if check is not None:
+                check(conn)
     except sqlite3.Error as exc:
         raise InputError(
             f"The evidence index cannot be written: {exc}. "
@@ -188,6 +201,43 @@ def rows_of_folders(
             "Check the permissions of the index file."
         ) from exc
     return [_item(tuple(r)) for r in rows]
+
+
+def unruled_text_matches(
+    conn: sqlite3.Connection, source: str, phrase: str
+) -> list[Item]:
+    """Return the `indexed` rows of `source` with no rule whose text has `phrase`.
+
+    `phrase` is one quoted FTS5 phrase (`darzi.evidence.words.phrase`); it is
+    matched against the `text` column only. The rows come in ref order. This
+    reads uncommitted rows of the same connection, so it works inside the
+    transaction of `replace_source`.
+    """
+    rows = conn.execute(
+        f"SELECT {', '.join(f'items.{c}' for c in COLUMNS)} FROM items_fts "
+        "JOIN items ON items.rowid = items_fts.rowid "
+        "WHERE items_fts MATCH ? AND items.source = ? "
+        "AND items.status = 'indexed' AND items.rule = '' ORDER BY items.ref",
+        (f"text : {phrase}", source),
+    ).fetchall()
+    return [_item(tuple(r)) for r in rows]
+
+
+def update_row(conn: sqlite3.Connection, item: Item) -> None:
+    """Set the status, rule and text of the row of `item`; commit nothing.
+
+    The text is stored as `replace_source` stores it: only for `indexed`.
+    """
+    text = normalize(item.text) if item.status == "indexed" else ""
+    conn.execute(
+        "UPDATE items SET status = ?, rule = ?, text = ? WHERE source = ? AND ref = ?",
+        (item.status, item.rule, text, item.source, item.ref),
+    )
+
+
+def delete_row(conn: sqlite3.Connection, source: str, ref: str) -> None:
+    """Delete the row of `source` and `ref`; commit nothing."""
+    conn.execute("DELETE FROM items WHERE source = ? AND ref = ?", (source, ref))
 
 
 def _item(row: tuple[Any, ...]) -> Item:

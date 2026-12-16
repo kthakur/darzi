@@ -40,6 +40,7 @@ from darzi.evidence.rules import (
     apply,
     load_decisions,
     match_rule,
+    safety_net,
 )
 from darzi.evidence.store import open_index, replace_source, rows_of_folders, search
 from darzi.facts.repo import InputError, find_repo
@@ -228,6 +229,23 @@ def _recheck(
     return kept, dropped
 
 
+def _after_net(
+    items: Sequence[Item], net: dict[str, Item | None]
+) -> tuple[list[Item], int]:
+    """Return `items` as the safety net left them, and the count it dropped."""
+    out: list[Item] = []
+    dropped = 0
+    for item in items:
+        if item.ref in net:
+            changed = net[item.ref]
+            if changed is None:
+                dropped += 1
+                continue
+            item = changed
+        out.append(item)
+    return out, dropped
+
+
 def _index(repo_arg: Path | None, source_id: str) -> int:
     """Read one source and replace its rows.
 
@@ -241,6 +259,10 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     The rows change only where the reader ran. A source that failed as a
     whole keeps all its old rows; a folder that the reader skipped (a git
     repo that it refused or could not read) keeps its old rows.
+
+    In the same transaction, the safety net (`safety_net`) checks the
+    `indexed` rows again with the index itself; the counts include what it
+    held or dropped.
     """
     root, config = _setup(repo_arg)
     src = _source(config, source_id)
@@ -251,15 +273,23 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     for where, reason in result.errors:
         print(safe(f"error {where}: {reason}"), file=sys.stderr)
     kept, dropped = _split(result.items, decisions)
+    net: dict[str, Item | None] = {}
+
+    def check(c: sqlite3.Connection) -> None:
+        net.update(safety_net(c, src.id, config.holds, decisions))
+
     conn = open_index(config.index)
     try:
         folders = None if result.failed else result.skipped
         old, old_dropped = _recheck(
             rows_of_folders(conn, src.id, folders), config.holds, decisions
         )
-        replace_source(conn, src.id, [*kept, *old])
+        replace_source(conn, src.id, [*kept, *old], check=check)
     finally:
         conn.close()
+    kept, net_dropped = _after_net(kept, net)
+    dropped += net_dropped
+    old_dropped += _after_net(old, net)[1]
     if result.failed:
         print(
             f"{src.id}: not indexed. The old rows stay, checked again against "

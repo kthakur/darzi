@@ -7,6 +7,7 @@ index file in `tmp_path`, outside every git repo.
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -400,8 +401,118 @@ def test_search_shows_no_control_characters(
     capsys.readouterr()
     assert run(root, "search", "pgwidget") == 0
     out = capsys.readouterr().out
+    # The index stores normalized text: the control character is gone.
     assert "\x1b" not in out
-    assert "?[31mred" in out
+    assert "pgwidget [31mred[0m done" in out
+    # A row written by an earlier version still shows no control character.
+    conn = sqlite3.connect(root.parent / "store" / "evidence.db")
+    with conn:
+        conn.execute("UPDATE items SET title = 'Install \x1b[31m flow'")
+    conn.close()
+    assert run(root, "search", "pgwidget") == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "Install ?[31m flow" in out
+
+
+def test_underscore_and_invisible_characters_do_not_hide_a_word(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1, body="annual_salary: 123456")
+    add_mail(root, 2, body="sal​ary 9999")
+    add_mail(root, 3, body="Your ｓａｌａｒｙ is 9999")
+    add_mail(root, 4, body="The salaryman survey.")
+    assert run(root, "index", "mail-test") == 0
+    assert "indexed 1, held 3," in capsys.readouterr().out
+    assert run(root, "search", "salary OR 123456 OR 9999", "--json") == 0
+    assert found(capsys) == []
+    assert run(root, "search", "salaryman", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == ["m4@example.com"]
+
+
+def miss_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the hold rule matcher of the mail reader and the CLI miss each word."""
+
+    def no_match(rules: Any, fields: Any) -> None:
+        return None
+
+    monkeypatch.setattr("darzi.evidence.read_mail.match_rule", no_match)
+    monkeypatch.setattr("darzi.evidence.cli.match_rule", no_match)
+
+
+def test_safety_net_holds_a_word_that_the_matcher_misses(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    add_pay(root, 1)
+    miss_words(monkeypatch)
+    assert run(root, "index", "mail-test") == 0
+    assert "indexed 1, held 1, metadata 0, dropped 0" in capsys.readouterr().out
+    assert run(root, "search", "salary", "--json") == 0
+    assert found(capsys) == []
+    assert run(root, "search", "Payslip", "--json") == 0
+    [row] = found(capsys)
+    assert (row["ref"], row["status"], row["text"]) == ("m101@example.com", "held", "")
+    assert run(root, "held") == 0
+    assert "pay  1" in capsys.readouterr().out
+
+
+def test_safety_net_follows_the_owner_decisions(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pay(root, 3)
+    miss_words(monkeypatch)
+    run(root, "decide", "mail-test", "pay", "read", "--ref", "m101@example.com")
+    run(root, "decide", "mail-test", "pay", "metadata", "--ref", "m102@example.com")
+    run(root, "decide", "mail-test", "pay", "drop", "--ref", "m103@example.com")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert "indexed 1, held 0, metadata 1, dropped 1, errors 0" in out
+    assert run(root, "search", "Payslip", "--json") == 0
+    rows = {r["ref"]: (r["status"], r["text"]) for r in found(capsys)}
+    assert rows == {
+        "m101@example.com": ("indexed", "Your salary statement."),
+        "m102@example.com": ("metadata", ""),
+    }
+
+
+def test_safety_net_checks_the_kept_old_rows(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    add_mail(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    add_hold(root, "widgets", "pgwidget")
+    miss_words(monkeypatch)
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    capsys.readouterr()
+    assert run(root, "search", "Install", "--json") == 0
+    [row] = found(capsys)
+    assert (row["status"], row["text"]) == ("held", "")
+
+
+def test_a_crash_in_the_safety_net_keeps_the_old_rows(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    assert run(root, "index", "mail-test") == 0
+    add_pay(root, 1)
+    miss_words(monkeypatch)
+
+    def crash(*args: Any) -> None:
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr("darzi.evidence.cli.safety_net", crash)
+    with pytest.raises(RuntimeError):
+        run(root, "index", "mail-test")
+    capsys.readouterr()
+    assert run(root, "search", "salary OR Payslip OR pgwidget", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
 
 
 def test_check_command(

@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import stat
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Generator
@@ -59,7 +60,12 @@ NUL_NOTE = (
     "text has a NUL character (a wrong encoding, or not a text file), so the "
     "hold rules cannot check it; save it as UTF-8 or decide to release"
 )
-UNREADABLE_NOTES = (DECODE_NOTE, NUL_NOTE)
+BOM_NOTE = (
+    "text has a UTF-16 or UTF-32 byte-order mark, but its bytes also read as "
+    "UTF-8 text, or most of its characters are unassigned or private use, so "
+    "the hold rules cannot check it; save it as UTF-8 or decide to release"
+)
+UNREADABLE_NOTES = (DECODE_NOTE, NUL_NOTE, BOM_NOTE)
 
 _BOMS = (
     (codecs.BOM_UTF8, "utf-8"),
@@ -440,6 +446,9 @@ def _text(data: bytes, limit: int) -> tuple[str, str]:
     `head` were not decoded, or when `head` decodes to more than `limit`
     characters. A cut can fall inside a character: those last bytes are not
     a decode error. Text that does not decode gives no text and DECODE_NOTE.
+    Wide text (a UTF-16 or UTF-32 mark) whose bytes also read as UTF-8 text,
+    or whose characters are mostly unassigned or private use, is ambiguous:
+    it gives no text and BOM_NOTE.
     """
     encoding, start = _encoding(data)
     head = data[start : start + limit * 4]
@@ -449,8 +458,50 @@ def _text(data: bytes, limit: int) -> tuple[str, str]:
         text = decoder.decode(head, final=not more)
     except UnicodeDecodeError:
         return "", DECODE_NOTE
+    if encoding != "utf-8" and (
+        _also_utf8_text(head, not more, text) or _mostly_unassigned(text)
+    ):
+        return "", BOM_NOTE
     cut = more or len(text) > limit
     return text[:limit], (TOO_LONG_NOTE if cut else "")
+
+
+def _also_utf8_text(head: bytes, final: bool, text: str) -> bool:
+    """Return True when the wide-text bytes `head` also read as other UTF-8 text.
+
+    `text` is what the UTF-16 or UTF-32 byte-order mark gives. The bytes
+    read as UTF-8 text when they decode as UTF-8 and fewer than a quarter of
+    those characters are NUL or other control characters (tab, newline and
+    carriage return do not count). Real wide text has a NUL or a control
+    character in most of its UTF-8 characters, or reads as the same text
+    once the NULs are removed. Then the hold rules would check one text
+    while the index stores another, so the file is unreadable.
+    """
+    try:
+        other = codecs.getincrementaldecoder("utf-8")(errors="strict").decode(
+            head, final=final
+        )
+    except UnicodeDecodeError:
+        return False
+    if other.replace("\x00", "") == text:
+        return False
+    controls = sum(1 for c in other if _is_control(c))
+    return controls * 4 < len(other)
+
+
+def _is_control(char: str) -> bool:
+    return char not in "\t\n\r" and (char < " " or "\x7f" <= char <= "\x9f")
+
+
+def _mostly_unassigned(text: str) -> bool:
+    """Return True when most characters of `text` are unassigned or private use.
+
+    White space does not count. Unassigned and private-use code points are
+    the Unicode categories Cn and Co.
+    """
+    shown = [c for c in text if not c.isspace()]
+    odd = sum(1 for c in shown if unicodedata.category(c) in ("Cn", "Co"))
+    return odd * 2 > len(shown)
 
 
 def extract_data(name: str, data: bytes, limit: int) -> tuple[str, dict[str, str], str]:

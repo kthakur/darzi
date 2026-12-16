@@ -485,6 +485,57 @@ def test_a_real_rule_wins_over_unreadable_text(tmp_path: Path) -> None:
         assert (hr.status, hr.rule, hr.text) == ("held", "hr", "")
 
 
+AMBIGUOUS = "Salary slip for Test Person, café naïve résumé".encode()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\xff\xfe" + AMBIGUOUS,
+        b"\xfe\xff" + AMBIGUOUS,
+        b"\xff\xfeAcme notes\r\n",
+        b"\xff\xfe" + " ab".encode("utf-16-le"),
+        b"\xff\xfe\x00\x00" + "\U000f0000\U000f0001\U000f0002".encode("utf-32-le"),
+    ],
+    ids=["utf16-le-bom-utf8", "utf16-be-bom-utf8", "short", "private-use", "utf32"],
+)
+def test_ambiguous_bom_text_is_held_as_unreadable(tmp_path: Path, data: bytes) -> None:
+    assert len(AMBIGUOUS) % 2 == 0
+    put(tmp_path, "work/note.txt", data)
+    res = read(tmp_path, rules=(PAY,))
+    assert res.errors == []
+    (item,) = res.items
+    assert (item.status, item.rule, item.text) == ("held", "unreadable-text", "")
+    assert "decide to release" in item.error
+
+
+@pytest.mark.parametrize(
+    ("bom", "encoding"),
+    [
+        (b"\xff\xfe", "utf-16-le"),
+        (b"\xfe\xff", "utf-16-be"),
+        (b"\xff\xfe\x00\x00", "utf-32-le"),
+        (b"\x00\x00\xfe\xff", "utf-32-be"),
+    ],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Acme notes\nTest Person, 555-0100\n",
+        "Café naïve résumé at Acme",
+        "Przegląd łączy w Acme",
+        "Заметки Acme",
+        "Acme 会议记录",
+    ],
+)
+def test_real_wide_text_with_a_bom_is_still_indexed(
+    tmp_path: Path, bom: bytes, encoding: str, text: str
+) -> None:
+    put(tmp_path, "work/note.txt", bom + text.encode(encoding))
+    (item,) = read(tmp_path, rules=(PAY,)).items
+    assert (item.status, item.rule, item.text) == ("indexed", "", text)
+
+
 def test_plain_utf8_is_still_indexed(tmp_path: Path) -> None:
     put(tmp_path, "work/note.txt", "Café notes at Acme".encode())
     (item,) = read(tmp_path, rules=(PAY,)).items

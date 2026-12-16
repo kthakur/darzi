@@ -72,6 +72,24 @@ def test_text_is_stored_only_for_indexed_rows(tmp_path: Path, status: str) -> No
     assert found[0].status == status
 
 
+def test_stored_text_is_normalized(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    item = make_item(
+        ref="m4",
+        title="Ｐay ​note",
+        people="Test­ Person",
+        attachments="slip‍.pdf",
+        text="sal​ary \x1b[31mred café\ttab",
+    )
+    replace_source(conn, "mail-test", [item])
+    (row,) = rows_of_folders(conn, "mail-test", None)
+    assert row.title == "Pay note"
+    assert row.people == "Test Person"
+    assert row.attachments == "slip.pdf"
+    assert row.text == "salary [31mred café\ttab"
+    assert [i.ref for i in search(conn, "salary")] == ["m4"]
+
+
 def test_replace_source_removes_old_rows_of_that_source_only(tmp_path: Path) -> None:
     conn = open_index(tmp_path / "e.db")
     replace_source(conn, "mail-test", [make_item(ref="m1", text="alpha")])

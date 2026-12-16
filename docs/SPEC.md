@@ -949,6 +949,21 @@ root. The configuration is strict: an unknown key is invalid input.
 A rule matches when one of its `words` is in one of its `fields`: whole words,
 letter case ignored. The first rule that matches applies.
 
+- Normalization: one function makes the text that the hold rules see and the
+  text that the index stores. It removes format characters (Unicode Cf: zero-width
+  spaces and joiners, the soft hyphen, direction marks, the byte-order mark) and
+  control characters (Cc, except tab, newline and carriage return), then applies
+  Unicode NFKC.
+- Whole word: a word is a run of letters and digits (Unicode L* and N*); each
+  other character, `_` and `-` too, separates words, and diacritics are ignored.
+  This is the word model of the index's FTS5 `unicode61` tokenizer; where the two
+  differ, the rule matches more. So `annual_salary` matches `salary`, and
+  `salaryman` does not.
+- Safety net: in the transaction that writes the rows of a source, each word of
+  each rule that names `body` is an FTS5 phrase query on the stored `text` of
+  the `indexed` rows of that source that no rule matched. A row it finds is a
+  match of the first such rule: it is held, or follows the owner's decision.
+
 `evidence-decisions.yaml` in the data root holds the owner's decisions. Each
 decision has `source`, `rule`, `ref` and `action`. `ref = "*"` means each item
 of that source and rule. A decision for one `ref` wins over `*`. darzi writes
@@ -1031,7 +1046,10 @@ text, and a row that a `drop` decision now covers is removed.
   folder), the file is held with the built-in rule `unreadable-text`, with no
   text, and `error` says why and "decide to release". `facts evidence decide`
   accepts that rule; a `read` decision indexes the file with no text. A rule
-  that matches wins over `unreadable-text`.
+  that matches wins over `unreadable-text`. An ambiguous byte-order mark is
+  unreadable too: a UTF-16 or UTF-32 mark whose bytes also read as a different
+  UTF-8 text (fewer than a quarter of its characters are NUL or other control
+  characters), or whose text is mostly unassigned or private-use code points.
 
 ### Commands (E-6)
 

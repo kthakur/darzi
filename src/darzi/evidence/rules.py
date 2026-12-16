@@ -7,10 +7,9 @@ decision is `held`, with no text.
 
 import dataclasses
 import os
-import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -18,6 +17,8 @@ import yaml
 
 from darzi.evidence import Item
 from darzi.evidence.config import HoldRule
+from darzi.evidence.store import delete_row, unruled_text_matches, update_row
+from darzi.evidence.words import fold, normalize, phrase, word_pattern
 from darzi.facts.repo import InputError, read_yaml
 from darzi.paths import is_file
 
@@ -53,23 +54,34 @@ class Decision:
     action: Action
 
 
-@cache
-def _pattern(word: str) -> re.Pattern[str]:
-    """Return the whole-word, case-insensitive pattern for `word`."""
-    return re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
+def _has_word(text: str, words: Sequence[str]) -> bool:
+    """Return True when one of `words` is a whole word in the folded `text`."""
+    for word in words:
+        pattern = word_pattern(word)
+        if pattern is not None and pattern.search(text):
+            return True
+    return False
 
 
 def match_rule(rules: Sequence[HoldRule], fields: Mapping[str, str]) -> HoldRule | None:
     """Return the first rule in `rules` that matches `fields`, or None.
 
-    A rule matches when one of its `words` is a whole word (letter case
-    ignored) in one of its `fields`. A field that is not in `fields` does not
-    match. The order of `rules` is the order of facts.toml.
+    A rule matches when one of its `words` is a whole word in one of its
+    `fields`, with the word model of `darzi.evidence.words`: each field is
+    normalized first, letter case and diacritics are ignored, and each
+    character that is not a letter or a digit separates words. A field that
+    is not in `fields` does not match. The order of `rules` is the order of
+    facts.toml.
     """
+    folded: dict[str, str] = {}
     for rule in rules:
         for name in rule.fields:
             text = fields.get(name, "")
-            if text and any(_pattern(w).search(text) for w in rule.words):
+            if not text:
+                continue
+            if name not in folded:
+                folded[name] = fold(normalize(text))
+            if _has_word(folded[name], rule.words):
                 return rule
     return None
 
@@ -108,6 +120,42 @@ def apply(
     if decision.action == "read":
         return dataclasses.replace(item, status="indexed", rule=rule.rule)
     return dataclasses.replace(item, status="metadata", rule=rule.rule, text="")
+
+
+def safety_net(
+    conn: sqlite3.Connection,
+    source: str,
+    rules: Sequence[HoldRule],
+    decisions: Sequence[Decision],
+) -> dict[str, Item | None]:
+    """Check the `indexed` rows of `source` again, with the index itself.
+
+    Run it inside the transaction that wrote the rows. Each word of each rule
+    that names the field `body` is one FTS5 phrase query against the stored
+    text of the rows of `source` that are `indexed` and that no rule matched.
+    A row that the query finds is a rule match: it goes through `apply` with
+    the first such rule in the order of `rules`, so it is held, or follows
+    the owner's decision. The query checks the whole stored `text` column:
+    the index cannot tell the body of a commit from its file names, so it
+    holds more, never less. Returns each changed row by ref: the new row, or None when a
+    `drop` decision removed it.
+    """
+    found: dict[str, tuple[Item, HoldRule]] = {}
+    for rule in rules:
+        if "body" not in rule.fields:
+            continue
+        for word in rule.words:
+            for row in unruled_text_matches(conn, source, phrase(word)):
+                found.setdefault(row.ref, (row, rule))
+    changes: dict[str, Item | None] = {}
+    for ref, (row, rule) in sorted(found.items()):
+        kept = apply(row, rule, decisions)
+        if kept is None:
+            delete_row(conn, source, ref)
+        else:
+            update_row(conn, kept)
+        changes[ref] = kept
+    return changes
 
 
 def _check(where: str, entry: Any) -> Decision:
