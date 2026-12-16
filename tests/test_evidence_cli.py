@@ -15,8 +15,11 @@ import pytest
 import yaml
 
 from darzi.cli import main
+from darzi.evidence import read_files as read_files_module
 from darzi.evidence import read_git as read_git_module
 from darzi.evidence.read_git import GIT
+from tests.test_evidence_files import docx_bytes
+from tests.test_evidence_files import put as files_put
 from tests.test_evidence_git import acme, commit, git, init, record
 from tests.test_evidence_mail import emlx, message, put
 
@@ -265,8 +268,9 @@ def test_kept_rows_are_checked_against_a_new_hold_rule(
     assert run(root, "search", "pgwidget", "--json") == 0
     assert found(capsys) == []
     assert run(root, "search", "Install", "--json") == 0
-    [row] = found(capsys)
-    assert (row["ref"], row["status"], row["text"]) == ("m1@example.com", "held", "")
+    assert found(capsys) == []
+    assert run(root, "held") == 0
+    assert "- Install flow  ref: m1@example.com" in capsys.readouterr().out
 
 
 def test_kept_rows_follow_a_new_drop_decision(
@@ -391,11 +395,134 @@ def test_index_repo_with_another_log_encoding_holds_pay_commits(
     out = capsys.readouterr().out
     assert f"acme@{first}" in out and "Salary review" in out
     assert run(data, "search", "widget", "--json") == 0
-    # A held row keeps its title, so the search finds it by the title.
+    # A held row is not found by its title.
     rows = found(capsys)
-    assert [(r["ref"], r["status"]) for r in rows] == [
-        (f"acme@{second}", "held" if other else "indexed")
-    ]
+    expected = [] if other else [(f"acme@{second}", "indexed")]
+    assert [(r["ref"], r["status"]) for r in rows] == expected
+
+
+QUOKKA = ("Quokka Example", "quokka@example.com")
+
+
+def add_pay_rule(data: Path, fields: str) -> None:
+    """Add the hold rule `pay` (word "salary") on `fields` to facts.toml."""
+    toml = data / "facts.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8")
+        + f'\n[[evidence.hold]]\nrule = "pay"\nwords = ["salary"]\nfields = {fields}\n',
+        encoding="utf-8",
+    )
+
+
+def test_held_mail_is_not_found_by_its_title_or_people(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(root, 1)
+    add_mail(
+        root,
+        5,
+        subject="Zebranote review",
+        sender=f"{QUOKKA[0]} <{QUOKKA[1]}>",
+        body="Your salary statement.",
+    )
+    assert run(root, "index", "mail-test") == 0
+    assert "indexed 1, held 1," in capsys.readouterr().out
+    for word in ("Zebranote", "Quokka"):
+        assert run(root, "search", word, "--json") == 0
+        assert found(capsys) == []
+    assert run(root, "held") == 0
+    assert "- Zebranote review  ref: m5@example.com" in capsys.readouterr().out
+
+
+def test_read_decision_makes_the_title_searchable_and_a_hold_removes_it(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_mail(
+        root,
+        5,
+        subject="Zebranote review",
+        sender=f"{QUOKKA[0]} <{QUOKKA[1]}>",
+        body="Your salary statement.",
+    )
+    run(root, "index", "mail-test")
+    assert (
+        run(root, "decide", "mail-test", "pay", "read", "--ref", "m5@example.com") == 0
+    )
+    assert run(root, "index", "mail-test") == 0
+    capsys.readouterr()
+    for word in ("Zebranote", "Quokka"):
+        assert run(root, "search", word, "--json") == 0
+        assert [(r["ref"], r["status"]) for r in found(capsys)] == [
+            ("m5@example.com", "indexed")
+        ]
+    # The owner takes the decision back: the row is held again.
+    (root / "evidence-decisions.yaml").write_text("[]\n", encoding="utf-8")
+    assert run(root, "index", "mail-test") == 0
+    assert "held 1," in capsys.readouterr().out
+    for word in ("Zebranote", "Quokka"):
+        assert run(root, "search", word, "--json") == 0
+        assert found(capsys) == []
+
+
+@pytest.mark.skipif(not Path(GIT).exists(), reason=f"no {GIT}")
+def test_held_commit_is_not_found_by_its_title_or_people(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = git_root(tmp_path)
+    add_pay_rule(data, '["subject", "body"]')
+    repo = init(tmp_path / "repos" / "acme")
+    held = commit(repo, "notes.txt", "Zebranote salary notes", author=QUOKKA)
+    commit(repo, "a.txt", "Add the widget")
+    assert run(data, "index", "git-test") == 0
+    assert "indexed 1, held 1," in capsys.readouterr().out
+    for word in ("Zebranote", "Quokka", "salary"):
+        assert run(data, "search", word, "--json") == 0
+        assert found(capsys) == []
+    assert run(data, "held") == 0
+    assert f"- Zebranote salary notes  ref: acme@{held}" in capsys.readouterr().out
+
+
+def files_root(tmp_path: Path) -> Path:
+    """Return a data root with one files source on `<tmp_path>/tree/work`."""
+    data = tmp_path / "froot"
+    data.mkdir()
+    (data / "master.yaml").write_text("{}\n", encoding="utf-8")
+    (data / "facts.toml").write_text(
+        "[evidence]\n"
+        f"index = '{tmp_path / 'store' / 'evidence.db'}'\n\n"
+        "[[evidence.source]]\n"
+        'id = "files-test"\n'
+        'kind = "files"\n'
+        f"path = '{tmp_path / 'tree'}'\n"
+        'include = ["work"]\n',
+        encoding="utf-8",
+    )
+    add_pay_rule(data, '["body"]')
+    return data
+
+
+def test_held_files_are_not_found_by_their_title_or_people(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = files_root(tmp_path)
+    tree = tmp_path / "tree"
+    monkeypatch.setattr(read_files_module, "HOLD_TEXT_LIMIT", 100)
+    # Held by the rule pay, by unreadable-text and by text-too-long.
+    files_put(tree, "work/zebranote.docx", docx_bytes("Your salary", author=QUOKKA[0]))
+    files_put(tree, "work/yaknote.txt", b"Acme\x00notes")
+    files_put(tree, "work/gnunote.txt", b"a" * 101)
+    files_put(tree, "work/plain.txt", b"Acme notes")
+    assert run(data, "index", "files-test") == 0
+    assert "indexed 1, held 3," in capsys.readouterr().out
+    for word in ("zebranote", "Quokka", "yaknote", "gnunote"):
+        assert run(data, "search", word, "--json") == 0
+        assert found(capsys) == []
+    assert run(data, "held") == 0
+    out = capsys.readouterr().out
+    assert "pay  1" in out and "unreadable-text  1" in out
+    assert "text-too-long  1" in out
+    for name in ("zebranote.docx", "yaknote.txt", "gnunote.txt"):
+        assert f"- {name}  ref: work/{name}" in out
 
 
 def test_held_shows_the_ref_of_each_example(
@@ -512,10 +639,11 @@ def test_safety_net_holds_a_word_that_the_matcher_misses(
     assert run(root, "search", "salary", "--json") == 0
     assert found(capsys) == []
     assert run(root, "search", "Payslip", "--json") == 0
-    [row] = found(capsys)
-    assert (row["ref"], row["status"], row["text"]) == ("m101@example.com", "held", "")
+    assert found(capsys) == []
     assert run(root, "held") == 0
-    assert "pay  1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "pay  1" in out
+    assert "- Payslip month 1  ref: m101@example.com" in out
 
 
 def test_safety_net_follows_the_owner_decisions(
@@ -553,8 +681,9 @@ def test_safety_net_checks_the_kept_old_rows(
     assert run(root, "index", "mail-test") == 1
     capsys.readouterr()
     assert run(root, "search", "Install", "--json") == 0
-    [row] = found(capsys)
-    assert (row["status"], row["text"]) == ("held", "")
+    assert found(capsys) == []
+    assert run(root, "held") == 0
+    assert "widgets  1" in capsys.readouterr().out
 
 
 def test_a_crash_in_the_safety_net_keeps_the_old_rows(

@@ -916,6 +916,8 @@ an index file inside a git repo (it looks for a `.git` folder from the folder
 of the file upward, after it resolves links; a `.git` file of a worktree
 counts). It replaces all rows of one source in one transaction. It
 stores `text` only for an `indexed` row; each other row gets an empty text.
+A `held` row keeps its `title` and `people` in `items`, but not in `items_fts`:
+search does not find a held row by its title or people.
 Two items of one source with the same `ref` are invalid input (exit code 2),
 and the old rows stay.
 

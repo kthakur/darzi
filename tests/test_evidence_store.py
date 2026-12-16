@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +11,12 @@ import pytest
 
 from darzi.evidence import Item, ReadResult
 from darzi.evidence.store import (
+    delete_row,
     open_index,
     replace_source,
     rows_of_folders,
     search,
+    update_row,
 )
 from darzi.facts.repo import InputError
 
@@ -67,9 +70,113 @@ def test_text_is_stored_only_for_indexed_rows(tmp_path: Path, status: str) -> No
     held = make_item(ref="m3", title="Monthly note", status=status, text="payslip")
     replace_source(conn, "mail-test", [held])
     assert search(conn, "payslip") == []
-    found = search(conn, "monthly")
-    assert [i.text for i in found] == [""]
-    assert found[0].status == status
+    (row,) = rows_of_folders(conn, "mail-test", None)
+    assert (row.text, row.status) == ("", status)
+
+
+def fts_count(conn: sqlite3.Connection, query: str) -> int:
+    """Return the count of `items_fts` matches, as Datasette's search box sees."""
+    sql = "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?"
+    return int(conn.execute(sql, (query,)).fetchone()[0])
+
+
+def test_held_row_is_not_found_by_its_title_or_people(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    held = make_item(ref="m3", title="Salary notes", people="Quinn <q@example.com>")
+    replace_source(conn, "mail-test", [dataclasses.replace(held, status="held")])
+    assert search(conn, "salary") == []
+    assert search(conn, "quinn") == []
+    assert fts_count(conn, "salary OR quinn") == 0
+    # The title and people stay in the items table.
+    (row,) = rows_of_folders(conn, "mail-test", None)
+    assert (row.title, row.people) == ("Salary notes", "Quinn <q@example.com>")
+
+
+def test_metadata_row_is_found_by_its_title_and_people(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    item = make_item(ref="m3", title="Salary notes", people="Quinn", status="metadata")
+    replace_source(conn, "mail-test", [item])
+    assert [i.ref for i in search(conn, "salary")] == ["m3"]
+    assert [i.ref for i in search(conn, "quinn")] == ["m3"]
+
+
+def test_a_row_that_becomes_held_leaves_the_search(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    item = make_item(ref="m3", title="Salary notes", people="Quinn")
+    replace_source(conn, "mail-test", [item])
+    assert [i.ref for i in search(conn, "salary")] == ["m3"]
+    with conn:
+        update_row(conn, dataclasses.replace(item, status="held", rule="pay"))
+    assert search(conn, "salary") == []
+    assert search(conn, "quinn") == []
+    assert fts_count(conn, "salary OR quinn") == 0
+    with conn:
+        update_row(conn, dataclasses.replace(item, status="indexed", rule="pay"))
+    assert [i.ref for i in search(conn, "salary")] == ["m3"]
+    assert [i.ref for i in search(conn, "quinn")] == ["m3"]
+
+
+def test_deleting_a_held_row_keeps_the_search_whole(tmp_path: Path) -> None:
+    conn = open_index(tmp_path / "e.db")
+    items = [
+        make_item(ref="m1", title="Salary notes", status="held"),
+        make_item(ref="m2", title="Salary plan"),
+    ]
+    replace_source(conn, "mail-test", items)
+    replace_source(conn, "mail-test", items)
+    with conn:
+        delete_row(conn, "mail-test", "m1")
+    assert [i.ref for i in search(conn, "salary")] == ["m2"]
+    # A 'delete' with other values than the insert would corrupt the index.
+    conn.execute("INSERT INTO items_fts(items_fts) VALUES ('integrity-check')")
+
+
+def _old_index(path: Path) -> None:
+    """Write an index as the version before #89 made it: held titles in FTS5."""
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE items ("
+        + ", ".join(f"{c} NOT NULL" for c in _OLD_COLUMNS)
+        + ", PRIMARY KEY (source, ref));"
+        "CREATE VIRTUAL TABLE items_fts USING fts5("
+        "title, people, text, content='items', content_rowid='rowid');"
+        "CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN "
+        "INSERT INTO items_fts(rowid, title, people, text) "
+        "VALUES (new.rowid, new.title, new.people, new.text); END;"
+    )
+    row = make_item(ref="m1", title="Salary notes", people="Quinn", status="held")
+    values = [getattr(row, c) for c in _OLD_COLUMNS]
+    values[_OLD_COLUMNS.index("sent_by_owner")] = int(row.sent_by_owner)
+    marks = ", ".join("?" for _ in _OLD_COLUMNS)
+    with conn:
+        conn.execute(f"INSERT INTO items VALUES ({marks})", values)
+    conn.close()
+
+
+_OLD_COLUMNS = (
+    "source", "kind", "ref", "date", "title", "people", "folder", "path",
+    "thread", "attachments", "sent_by_owner", "status", "rule", "text", "error",
+)  # fmt: skip
+
+
+def test_open_index_upgrades_an_older_index(tmp_path: Path) -> None:
+    _old_index(tmp_path / "e.db")
+    conn = open_index(tmp_path / "e.db")
+    assert search(conn, "salary") == []
+    assert search(conn, "quinn") == []
+    assert fts_count(conn, "salary OR quinn") == 0
+    item = make_item(ref="m2", title="Salary plan")
+    replace_source(conn, "git-test", [dataclasses.replace(item, source="git-test")])
+    assert [i.ref for i in search(conn, "salary")] == ["m2"]
+    conn.close()
+    again = open_index(tmp_path / "e.db")
+    assert [i.ref for i in search(again, "salary")] == ["m2"]
+
+
+def test_search_finds_no_held_row_of_an_older_index(tmp_path: Path) -> None:
+    _old_index(tmp_path / "e.db")
+    conn = sqlite3.connect(tmp_path / "e.db")
+    assert search(conn, "salary") == []
 
 
 def test_stored_text_is_normalized(tmp_path: Path) -> None:
@@ -211,7 +318,14 @@ def test_search_filters(tmp_path: Path) -> None:
     assert [i.ref for i in search(conn, "widget", date_to="2026-02")] == ["m1", "r@1"]
     both = search(conn, "widget", date_from="2026-02", date_to="2026-02")
     assert [i.ref for i in both] == ["r@1"]
-    assert [i.ref for i in search(conn, "install", status="held")] == ["m3"]
+    assert [i.ref for i in search(conn, "install", status="metadata")] == []
+    assert [i.ref for i in search(conn, "install", status="indexed")] == [
+        "m1",
+        "r@1",
+        "m2",
+    ]
+    # A held row is not found by its title.
+    assert search(conn, "install", status="held") == []
     assert [i.ref for i in search(conn, "widget", limit=1)] == ["m1"]
 
 
