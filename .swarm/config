@@ -44,3 +44,6 @@ sensitive=src/darzi/runs/approve_server.py
 sensitive=src/darzi/runs/passkey.py
 sensitive=src/darzi/runs/enroll.py
 sensitive=src/darzi/runs/finalize.py
+# Where darzi finds and writes the data root.
+sensitive=src/darzi/config.py
+sensitive=src/darzi/paths.py

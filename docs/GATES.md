@@ -74,18 +74,38 @@ administrators; force pushes are blocked.
 
 ## Permission setup
 
-Approved by the owner on 2026-12-14:
+Changed by the owner on 2026-12-15 (the first setup, 2026-12-14, had the
+sandbox off). All of it is in `.claude/settings.local.json`:
 
-- Sandbox: off. The tests need LibreOffice, `ssh-keygen`, subprocesses and
-  the uv cache. In the Codex sandbox the same suite gave 13 failures and 265
-  errors, so the Claude sandbox would likely block them too.
-- Network hosts, extra write folders, excludedCommands: none (no sandbox).
-- Allow rules added in `.claude/settings.local.json`: `uv run`,
-  `gh run view`, `gh run list`, `gh run watch`, `gh pr view`,
-  `gh pr checks`, `gh issue view`. None of them merges or changes settings.
-- Ask rules removed: none (there were none).
+- Sandbox: on, with auto-allow. A command that runs in the sandbox needs no
+  permission prompt. A command that the sandbox blocks may run outside it
+  only through the normal permission prompt.
+- Network hosts: `github.com`, `api.github.com`, `*.githubusercontent.com`,
+  `pypi.org`, `files.pythonhosted.org`. Local port binding is allowed.
+- Extra write folders: the uv, pyright and ruff caches.
+- excludedCommands (run outside the sandbox, still under the allow rules):
+  `gh`, `git push`, `git fetch`, `git ls-remote`, `git pull`,
+  `git worktree`, `git -C`, `git commit`, `git branch`, `git switch`,
+  `git merge`, `codex`, and the swarm-manager scripts. In the sandbox,
+  `.git/config` and `.git/worktrees` are read-only, so these git commands
+  fail there halfway.
+- Allow rules: routine read and build commands (`uv run`, `gh run`, `gh pr
+  view`, `git status`, `git log` and others). None of them merges or changes
+  settings. Ask rules removed: none.
+
+Known limits of the sandbox:
+
+- The tests that bind a local port (approval server, approval lock, doctor,
+  pages) fail in the sandbox with "Operation not permitted". Run the full
+  suite outside the sandbox before a push.
+- The privacy scan reads its term list in the private data root, which the
+  sandbox hides. Run `scripts/privacy_scan.py` (and so `git push`, through the
+  pre-push hook) outside the sandbox. The agent still never reads the data
+  root itself.
 
 The deny rule for the private data root in `.claude/settings.local.json` stays.
+A routine command that fails only in the sandbox goes into `excludedCommands`
+and the allow list, with the owner's approval.
 
 ## Verifier
 
