@@ -331,6 +331,26 @@ def test_export_empty_location_is_null(
     assert base["workExperience"][1]["location"] == "Shelbyville, ST"
 
 
+def test_portfolio_items_still_go_on_the_resume(selection: dict[str, Any]) -> None:
+    """`exclude_from: [portfolio]` leaves the resume path as it is."""
+    master = copy.deepcopy(MASTER)
+    acme = next(r for r in master["roles"] if r["id"] == "acme")
+    acme["exclude_from"] = ["portfolio"]
+    bullet = next(b for b in acme["bullets"] if b["id"] == "acme-accessibility")
+    bullet["exclude_from"] = ["portfolio"]
+    plant = next(p for p in master["projects"] if p["id"] == "plant-app")
+    plant["exclude_from"] = ["portfolio"]
+    selection["work"][0]["bullets"].append("acme-accessibility")
+    assert errors(selection, master=master) == []
+    base, base_map = export(public_copy(master, RULES), selection, "sel.yaml", RULES)
+    assert base["workExperience"][0]["company"] == "Acme"
+    assert base["workExperience"][0]["description"][-1] == " ".join(
+        bullet["text"].split()
+    )
+    assert base_map["entries"][0]["bullets"][-1] == "acme-accessibility"
+    assert base["personalProjects"][0]["name"] == "Plant Care App"
+
+
 def test_export_refuses_a_bullet_that_is_not_public(selection: dict[str, Any]) -> None:
     master = copy.deepcopy(MASTER)
     acme = next(r for r in master["roles"] if r["id"] == "acme")

@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- `master.yaml`: `exclude_from` accepts the new value `portfolio` on roles,
+  projects and bullets (#56). Such an item stays in the public copy, so
+  `facts export`, `facts fit` and the checks can still put it on a résumé.
+- New option `facts public --portfolio`. It prints the public copy without
+  each item that has `portfolio` in `exclude_from`, for a portfolio site. It
+  refuses private data in the same way as `facts public`.
+
 ## 0.3.0 (11 December 2026)
 
 Passkey approval (W-17). The owner can approve a run or a selection on the

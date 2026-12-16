@@ -144,6 +144,13 @@ folder that has `master.yaml`. Each command also accepts `--repo PATH`.
 | `facts.toml` | Settings | The owner |
 | `allowed_signers` | The owner's public signing key | The owner |
 
+`exclude_from` in `master.yaml` (roles, projects, bullets) lists where an item
+must not go. A job type (such as `corporate-tech`) leaves the item out of the
+résumés of that type (R-11). `all` leaves it out of each output, also the public
+copy. `portfolio` leaves it out only of `facts public --portfolio`, the copy for
+a portfolio site; the item stays in the public copy, so `facts export`,
+`facts fit` and the checks can still use it on a résumé.
+
 `facts.toml`:
 
 ```toml
@@ -224,7 +231,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | Command | Does | Source |
 |---|---|---|
 | `facts validate` | Checks `master.yaml` and `rules.yaml` | Port |
-| `facts public` | Prints the public copy of the facts as JSON | Port |
+| `facts public [--portfolio]` | Prints the public copy of the facts as JSON. With `--portfolio`, leaves out each role, project and bullet with `portfolio` in `exclude_from` (section 5). Both refuse (exit code 1) when the scan finds private data in the public copy. | Port, plus `--portfolio` |
 | `facts query --tags a,b [--text t]` | Finds public bullets | Port |
 | `facts check SELECTION` or `RUN` | Runs the rules. For a run, writes `check.json`. | Port |
 | `facts export SELECTION --run RUN` | Writes `base.json` and `base.map.json`. Refuses a selection with no valid approval. | Port |
