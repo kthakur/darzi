@@ -39,6 +39,8 @@ _SAFE_ENV = {
     "GIT_ASKPASS": "/bin/false",
     "SSH_ASKPASS": "/bin/false",
 }
+# The last settings keep the list of changed files whole and as it is: the
+# root commit lists its files, and no name is relative, cut or given a prefix.
 _SAFE_CONFIG = (
     "core.quotePath=false",
     "protocol.allow=never",
@@ -49,6 +51,11 @@ _SAFE_CONFIG = (
     "core.askPass=",
     "i18n.logOutputEncoding=UTF-8",
     "i18n.commitEncoding=UTF-8",
+    "log.showRoot=true",
+    "diff.relative=false",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.ignoreSubmodules=none",
 )
 # A repo config with one of these keys is refused: a partial clone or a
 # promisor remote can make git fetch, and an include can set either one.
@@ -62,47 +69,61 @@ _ALTERNATES_DEPTH = 5
 _VERSION = re.compile(r"git version (\d+)\.(\d+)")
 _FIX_REPO = "Fix the repo, or take it out of include."
 
-# One record per commit: RS, then the fields with NUL between them, then a
-# NUL. `--name-only` puts the changed file names after the last NUL. `%e` is
-# the encoding that the commit names in its header ("" for none).
-_RS = "\x1e"
+# The reader trusts no text that git formats for display: git can convert,
+# quote, escape, cut or drop a value when it formats it. `git log` gives only
+# the commit hashes and the changed file names, with `-z`: each item ends with
+# a NUL, and a name is its raw bytes, not quoted. A commit is RS and its hash,
+# then a status and a name for each changed file. The message, the author,
+# the address and the date come from the commit object (`git cat-file`).
 _FS = "\x00"
-_FIELDS = 6
-_FORMAT = "--format=%x1e%H%x00%e%x00%an%x00%ae%x00%ad%x00%B%x00"
-# The output is UTF-8, whatever the repo config says: this option and two
-# settings of _SAFE_CONFIG override the log output encoding and the commit
-# encoding settings of the repo. The reader reads the bytes as UTF-8. A byte
-# that is not UTF-8 becomes a surrogate escape (U+DC80 to U+DCFF), so the
-# reader knows that the commit does not decode.
+_LOG_ARGS = (
+    "-z",
+    "--format=%x1e%H",
+    "--name-status",
+    "--no-renames",
+    "--diff-merges=off",
+    "--no-ext-diff",
+)
+# This option and two settings of _SAFE_CONFIG override the log output
+# encoding and the commit encoding settings of the repo. The reader reads the
+# bytes as UTF-8. A byte that is not UTF-8 becomes a surrogate escape (U+DC80
+# to U+DCFF), so the reader knows that the commit does not decode.
 _UTF8 = "--encoding=UTF-8"
-# A commit that names another encoding in its header: git converts all of the
-# commit from that encoding before it fills in the format, and the result can
-# be wrong text, or no author and no date. For such a commit the reader reads
-# the author and the date from the commit object itself (`git cat-file
-# commit`). The rules cannot check its text, whatever its bytes are (UTF-16
-# text can also be UTF-8 with a NUL after each letter), so it is unreadable.
-_UTF8_NAMES = frozenset(("", "utf-8", "utf8"))
-_AUTHOR = re.compile(r"author (.*) <(.*)> (\d+) ([+-])(\d\d)(\d\d)")
+# The record of a commit, and the status of a change. With --no-renames and
+# --diff-merges=off a status is one letter; the first change of a commit has a
+# newline before its status.
+_HEADER = re.compile("\x1e([0-9a-f]{40}|[0-9a-f]{64})")
+_STATUS = re.compile("\n?[ADMTUX]")
+# A commit that names another encoding in its header, or names one more than
+# once: the rules cannot check its text, whatever its bytes are (UTF-16 text
+# can also be UTF-8 with a NUL after each letter), so it is unreadable. The
+# header must be exactly one of these names (ASCII, any case), or absent.
+_UTF8_NAMES = frozenset(("utf-8", "utf8"))
+_AUTHOR = re.compile(r"(.*) <(.*)> ([0-9]+) ([+-])([0-9]{2})([0-9]{2})")
 _ESCAPED = re.compile("[\udc80-\udcff]")
 # A control character (Unicode Cc) other than tab, newline and carriage
 # return: normalize() makes it a space, which can split a word. NUL too.
 _CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-_HASH = re.compile("[0-9a-f]{40}|[0-9a-f]{64}")
+# Each control character (Unicode Cc): a file name, an author or an address
+# may have none.
+_ANY_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 _UNDECODED_NOTE = (
-    "commit is not plain UTF-8 text (it names another encoding, or has a "
-    "byte that is not UTF-8 or a control character), so the hold rules "
-    "cannot check it; decide to release"
+    "commit is not plain UTF-8 text (its encoding header is not exactly "
+    "UTF-8, or its message, author, address or a file name has a byte that "
+    "is not UTF-8 or a control character), so the hold rules cannot check "
+    "it; decide to release"
 )
 
 
 @dataclass(frozen=True)
 class _Commit:
-    """One commit as `git log` gives it.
+    """One commit, read from raw bytes.
 
-    `undecoded` is True when the commit names an encoding other than UTF-8,
-    or when its fields have a byte that is not UTF-8 (then that byte is
-    U+FFFD) or a control character other than tab, newline and carriage
-    return.
+    `undecoded` is True when the encoding header of the commit is not
+    exactly UTF-8, when a field or a file name has a byte that is not UTF-8
+    (then that byte is U+FFFD), when the message has a control character
+    other than tab, newline and carriage return, or when the author, the
+    address or a file name has any control character.
     """
 
     hash: str
@@ -396,17 +417,12 @@ def _run_git(gitdir: Path, repo: Path, what: str, args: list[str]) -> str:
 
 
 def _log(gitdir: Path, repo: Path) -> str:
-    """Return the output of `git log` for `gitdir`, or raise _GitFailed."""
-    args = [
-        "log",
-        "--all",
-        "--no-color",
-        "--no-show-signature",
-        _UTF8,
-        "--date=iso-strict",
-        _FORMAT,
-        "--name-only",
-    ]
+    """Return the output of `git log` for `gitdir`, or raise _GitFailed.
+
+    The output has only the hash of each commit and its changed file names
+    (see _LOG_ARGS).
+    """
+    args = ["log", "--all", "--no-color", "--no-show-signature", _UTF8, *_LOG_ARGS]
     return _run_git(gitdir, repo, "git log", args)
 
 
@@ -474,42 +490,68 @@ def _clean(text: str) -> str:
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-def _records(out: str) -> list[str]:
-    """Return the commit records of `out`, or raise _BadOutput.
+def _records(out: str) -> list[tuple[str, list[str]]]:
+    """Return the hash and the changed file names of each commit in `out`.
 
-    A message or an author name can hold the byte RS, so a split on RS can
-    cut one record in parts. No field holds a NUL (git cuts `%B` at a NUL),
-    so a whole record has _FIELDS NULs: the parts are joined again, with RS,
-    until the record has them. Parts left at the end with too few NULs are
-    bad, and so is text before the first RS.
+    `out` is the output of `_log`: a list of items, each one ended by a NUL.
+    A commit is the item RS and its hash, then two items for each change: a
+    status and a file name. A file name is read by its place, never by what
+    it holds, so a name that looks like a record is still a name. Raise
+    _BadOutput when the output does not end with a NUL, when an item is not a
+    record or a status where one must be (text before the first record too),
+    or when a change has no name or an empty name.
     """
-    if out and not out.startswith(_RS):
-        raise _BadOutput("the output does not start with a record")
-    records: list[str] = []
-    part = ""
-    for piece in out.split(_RS)[1:]:
-        part = f"{part}{_RS}{piece}" if part else piece
-        if part.count(_FS) >= _FIELDS:
-            records.append(part)
-            part = ""
-    if part:
+    if not out:
+        return []
+    items = out.split(_FS)
+    if items.pop() != "":
         raise _BadOutput("the end of the output is not a whole record")
+    records: list[tuple[str, list[str]]] = []
+    at = 0
+    while at < len(items):
+        head = _HEADER.fullmatch(items[at])
+        if head is not None:
+            records.append((head.group(1), []))
+            at += 1
+            continue
+        if not records or _STATUS.fullmatch(items[at]) is None:
+            raise _BadOutput("a record has no full commit hash or no whole change")
+        if at + 1 >= len(items) or not items[at + 1]:
+            raise _BadOutput("a change has no file name")
+        records[-1][1].append(items[at + 1])
+        at += 2
     return records
 
 
-def _from_object(text: str) -> tuple[str, str, str, str]:
-    """Return the author, the address, the date and the message of a commit.
+def _encoding_is_utf8(head: list[str]) -> bool:
+    """Return True when the header lines `head` name UTF-8, or no encoding.
 
-    `text` is the commit object as `git cat-file commit` gives it: header
-    lines, an empty line, then the message. Raise _BadOutput when it has no
-    author line.
+    The `encoding` header must be there at most once, and its value must be
+    exactly `utf-8` or `utf8` (ASCII, any case): no space, no NUL, nothing
+    more.
     """
-    head, _, message = text.partition("\n\n")
-    for line in head.split("\n"):
-        found = _AUTHOR.fullmatch(line)
-        if found is not None:
-            break
-    else:
+    names = [line[len("encoding ") :] for line in head if line.startswith("encoding ")]
+    if not names:
+        return True
+    name = names[0]
+    return len(names) == 1 and name.isascii() and name.lower() in _UTF8_NAMES
+
+
+def _from_object(text: str) -> tuple[str, str, str, str, bool]:
+    """Return the author, address, date and message of a commit, from its bytes.
+
+    `text` is the commit object as `git cat-file` gives it: header lines, an
+    empty line, then the message. The fifth value is True when the encoding
+    header is exactly UTF-8 (or absent). The first `author` line counts, as
+    in git. Raise _BadOutput when there is no author line with a date of
+    ASCII digits and a time zone, when the time zone is out of range, or
+    when the date does not fit a Python datetime.
+    """
+    header, _, message = text.partition("\n\n")
+    head = header.split("\n")
+    author = next((line for line in head if line.startswith("author ")), None)
+    found = _AUTHOR.fullmatch(author[len("author ") :]) if author else None
+    if found is None:
         raise _BadOutput("a commit object has no author line")
     name, email, seconds, sign, hours, minutes = found.groups()
     if int(hours) >= 24 or int(minutes) >= 60:
@@ -519,8 +561,13 @@ def _from_object(text: str) -> tuple[str, str, str, str]:
         zone = timezone(-offset if sign == "-" else offset)
         when = datetime.fromtimestamp(int(seconds), tz=zone)
     except (OverflowError, OSError, ValueError) as exc:
-        raise _BadOutput("a commit object has no date") from exc
-    return name, email, when.isoformat(), message
+        raise _BadOutput("a commit object has no date that fits") from exc
+    return name, email, when.isoformat(), message, _encoding_is_utf8(head)
+
+
+def _bad_text(text: str, control: re.Pattern[str]) -> bool:
+    """Return True when `text` has a byte that is not UTF-8 or a `control`."""
+    return _ESCAPED.search(text) is not None or control.search(text) is not None
 
 
 def _commits(
@@ -528,41 +575,28 @@ def _commits(
 ) -> list[_Commit]:
     """Return the commits in the output `out` of `_log`, in git's order.
 
-    `read_objects(hashes)` returns the commit object of each hash. `%B` stops
-    at a NUL, so the reader checks the message of the object: a NUL or
-    another control character in it makes the commit unreadable. A commit
-    that names an encoding other than UTF-8 is unreadable too; its author
-    and date come from the object. Raise _BadOutput when a record is not a
-    whole commit record: its hash is not a full lowercase hash (40 or 64 hex
-    digits), or its date is not an ISO 8601 date.
+    `read_objects(hashes)` returns the commit object of each hash. Each field
+    comes from raw bytes: the message, the author, the address and the date
+    from the commit object, the file names from `out`. A commit is
+    unreadable when its encoding header is not exactly UTF-8, when a field
+    or a file name has a byte that is not UTF-8, when the message has a
+    control character other than tab, newline and carriage return, or when
+    the author, the address or a file name has any control character. Raise
+    _BadOutput when `out` is not a list of whole records, when an object is
+    missing, or when an object has no author or no date that fits.
     """
-    parsed: list[list[str]] = []
-    for record in _records(out):
-        fields = record.split(_FS, _FIELDS)
-        if _HASH.fullmatch(fields[0]) is None:
-            raise _BadOutput("a record has no full commit hash")
-        other = fields[1].strip().lower() not in _UTF8_NAMES
-        if not other and _date(fields[4]) is None:
-            raise _BadOutput("a record has no date")
-        parsed.append(fields)
-    objects = read_objects([fields[0] for fields in parsed])
+    records = _records(out)
+    objects = read_objects([sha for sha, _ in records])
     commits: list[_Commit] = []
-    for fields in parsed:
-        sha, files = fields[0], fields[_FIELDS]
-        other = fields[1].strip().lower() not in _UTF8_NAMES
+    for sha, names in records:
         raw = objects.get(sha)
         if raw is None:
             raise _BadOutput("a commit object is missing")
-        if other:
-            author, email, date, message = _from_object(raw)
-        else:
-            author, email, date, message = fields[2:_FIELDS]
-        if _date(date) is None:
-            raise _BadOutput("a record has no date")
-        raw_message = raw.partition("\n\n")[2]
-        undecoded = other or any(
-            _ESCAPED.search(f) is not None or _CONTROL.search(f) is not None
-            for f in (author, email, message, files, raw_message)
+        author, email, date, message, utf8 = _from_object(raw)
+        undecoded = (
+            not utf8
+            or _bad_text(message, _CONTROL)
+            or any(_bad_text(f, _ANY_CONTROL) for f in (author, email, *names))
         )
         commits.append(
             _Commit(
@@ -571,7 +605,7 @@ def _commits(
                 email=_clean(email),
                 date=date,
                 message=_clean(message).strip(),
-                files=tuple(f for f in _clean(files).splitlines() if f.strip()),
+                files=tuple(_clean(n) for n in names),
                 undecoded=undecoded,
             )
         )
@@ -668,12 +702,14 @@ def read_git(
     read with `git log --all`. A git older than 2.44 is one error entry, and
     the reader reads nothing (`failed`). A repo that the reader refuses (see
     `_git_dir`), a `git log` that fails, and output that is not a whole
-    commit record (a record with no full commit hash or no date) are each one
-    error entry, and the name of the repo goes in `skipped`, so its old rows
-    stay. The output is read as UTF-8, whatever the repo config says. A
-    commit that names another encoding, has bytes that are not UTF-8, or has
-    a control character in its message or fields, and that no rule matches,
-    is held with the rule `unreadable-text`. The text of an item goes into the item only
+    commit record (a record with no full commit hash or no whole change, or
+    a commit object with no author or no date that fits) are each one error
+    entry, and the name of the repo goes in `skipped`, so its old rows stay.
+    Each field is read from raw bytes, whatever the repo config says. A
+    commit whose encoding header is not exactly UTF-8, or whose message,
+    author, address or file names have bytes that are not UTF-8 or a control
+    character (see `_commits`), and that no rule matches, is held with the
+    rule `unreadable-text`. The text of an item goes into the item only
     through the owner's decisions (`apply`).
     """
     where = str(src.path)

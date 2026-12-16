@@ -244,13 +244,11 @@ def test_unreadable_commit_record_is_one_error(
 
 
 GOOD_HASH = "0123456789abcdef0123456789abcdef01234567"
-GOOD_DATE = "2026-01-15T10:00:00+02:00"
 
 
-def record(sha: str = GOOD_HASH, date: str = GOOD_DATE) -> str:
-    """Return one commit record as `_log` gives it."""
-    fields = f"{sha}\x00\x00Test Person\x00{OWNER}\x00{date}\x00Add a note\n\x00"
-    return f"\x1e{fields}\na.txt\n"
+def record(sha: str = GOOD_HASH, changes: str = "\nA\x00a.txt\x00") -> str:
+    """Return one commit record as `_log` gives it (`-z`, `--name-status`)."""
+    return f"\x1e{sha}\x00{changes}"
 
 
 @pytest.mark.parametrize(
@@ -261,11 +259,15 @@ def record(sha: str = GOOD_HASH, date: str = GOOD_DATE) -> str:
         record(sha=GOOD_HASH.upper()),
         record(sha=f"{GOOD_HASH}0"),
         record(sha=f"{GOOD_HASH} "),
-        record(date="yesterday"),
-        record(date=""),
+        record(changes="\nA\x00"),
+        record(changes="\nA\x00a.txt"),
+        record(changes="\nR100\x00a.txt\x00b.txt\x00"),
+        record(changes="\nZ\x00a.txt\x00"),
+        record(changes="\nA\x00\x00"),
+        f"a.txt\x00{record()}",
     ],
 )
-def test_record_without_a_full_hash_or_a_date_is_an_error(
+def test_record_without_a_full_hash_or_whole_changes_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
     init(tmp_path / "acme")
@@ -274,11 +276,38 @@ def test_record_without_a_full_hash_or_a_date_is_an_error(
         return record() + bad
 
     monkeypatch.setattr(read_git_module, "_log", broken_log)
+    monkeypatch.setattr(read_git_module, "_objects", good_objects)
     res = read(tmp_path)
     assert res.items == []
     assert [p for p, _ in res.errors] == ["acme"]
     assert "not a whole commit record" in res.errors[0][1]
     assert res.skipped == ["acme"]
+
+
+def good_objects(gitdir: Path, repo: Path, hashes: list[str]) -> dict[str, str]:
+    """Return a whole commit object, by Test Person, for each hash."""
+    head = f"tree x\nauthor Test Person <{OWNER}> {WHEN}\n"
+    return {h: f"{head}\nAdd a note\n" for h in hashes}
+
+
+def test_good_record_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    init(tmp_path / "acme")
+
+    def two_records(gitdir: Path, repo: Path) -> str:
+        names = "\nA\x00a.txt\x00M\x00\x1eb.txt\x00D\x00c d.txt\x00"
+        return record(changes=names) + record(sha="ab" * 20, changes="")
+
+    monkeypatch.setattr(read_git_module, "_log", two_records)
+    monkeypatch.setattr(read_git_module, "_objects", good_objects)
+    res = read(tmp_path)
+    assert res.errors == []
+    first, second = res.items
+    assert first.ref == f"acme@{GOOD_HASH}"
+    # The name with RS is read as a name, not as a new record; RS is a
+    # control character, so the commit is held.
+    assert first.rule == "unreadable-text"
+    assert (second.status, second.text) == ("indexed", "Add a note")
+    assert second.date == "2026-01-15T08:00:00Z"
 
 
 @pytest.mark.parametrize(
@@ -318,11 +347,8 @@ def test_record_with_a_sha256_hash_is_read(
     def long_log(gitdir: Path, repo: Path) -> str:
         return record(sha=sha)
 
-    def objects(gitdir: Path, repo: Path, hashes: list[str]) -> dict[str, str]:
-        return {h: "tree x\n\nAdd a note\n" for h in hashes}
-
     monkeypatch.setattr(read_git_module, "_log", long_log)
-    monkeypatch.setattr(read_git_module, "_objects", objects)
+    monkeypatch.setattr(read_git_module, "_objects", good_objects)
     res = read(tmp_path)
     assert res.errors == []
     assert [i.ref for i in res.items] == [f"acme@{sha}"]
@@ -416,23 +442,32 @@ WHEN = f"{1768464 * 1000} +0200"
 
 
 def write_commit(
-    repo: Path, message: bytes, *, encoding: str = "", when: str = WHEN
+    repo: Path,
+    message: bytes,
+    *,
+    encoding: str = "",
+    when: str = WHEN,
+    author: bytes = f"Test Person <{OWNER}>".encode(),
+    tree: str = "",
 ) -> str:
     """Write a commit object by hand on `main` of `repo`; return its hash.
 
-    `encoding` goes into an `encoding` header when it is not empty.
+    `encoding` goes into an `encoding` header when it is not empty. With no
+    `tree`, the tree holds the file `a.txt`.
     """
     if not (repo / ".git").exists():
         init(repo)
-    (repo / "a.txt").write_text("x\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    tree = git(repo, "write-tree").strip()
-    who = f"Test Person <{OWNER}> {when}"
-    head = f"tree {tree}\nauthor {who}\ncommitter {who}\n"
+    if not tree:
+        (repo / "a.txt").write_text("x\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        tree = git(repo, "write-tree").strip()
+    who = author + f" {when}".encode()
+    head = f"tree {tree}\n".encode() + b"author " + who + b"\ncommitter " + who
+    head += b"\n"
     if encoding:
-        head += f"encoding {encoding}\n"
+        head += f"encoding {encoding}\n".encode()
     note = repo.parent / f"{repo.name}-object.txt"
-    note.write_bytes(f"{head}\n".encode() + message)
+    note.write_bytes(head + b"\n" + message)
     args = ["hash-object", "-t", "commit", "-w", "--literally", str(note)]
     sha = git(repo, *args).strip()
     git(repo, "update-ref", "refs/heads/main", sha)
@@ -496,19 +531,21 @@ def test_a_real_rule_still_wins_over_unreadable_text(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "message",
+    ("message", "rule"),
     [
-        b"Add the widget\x00Salary 4242\n",
-        b"Add the widget\n\nSal\x00ary 4242\n",
-        b"Add the widget\x07\n",
-        b"Add the widget\n\n\x1b[31m note\n",
+        # The rule sees the raw message, past the NUL, so the real rule wins.
+        (b"Add the widget\x00Salary 4242\n", "pay"),
+        (b"Add the widget\n\nSal\x00ary 4242\n", "unreadable-text"),
+        (b"Add the widget\x07\n", "unreadable-text"),
+        (b"Add the widget\n\n\x1b[31m note\n", "unreadable-text"),
     ],
 )
 def test_utf8_message_with_a_control_byte_is_held(
-    tmp_path: Path, message: bytes
+    tmp_path: Path, message: bytes, rule: str
 ) -> None:
     write_commit(tmp_path / "acme", message)
-    assert held_unreadable(only_item(tmp_path, PAY_BODY))
+    item = only_item(tmp_path, PAY_BODY)
+    assert (item.status, item.rule, item.text) == ("held", rule, "")
 
 
 @pytest.mark.parametrize(
@@ -533,6 +570,219 @@ def test_commit_with_a_bad_time_zone_is_one_error(
     assert "not a whole commit record" in res.errors[0][1]
     assert res.skipped == ["bad"]
     assert {i.folder for i in res.items} == {"acme"}
+
+
+# The digits 0 to 9 as fullwidth digits (U+FF10 to U+FF19).
+FULLWIDTH = {ord(str(d)): chr(0xFF10 + d) for d in range(10)}
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        "99999999999999999999 +0000",
+        f"{'1' * 5000} +0000",
+        f"{17 * 10**8}".translate(FULLWIDTH) + " +0000",
+        f"{17 * 10**8}.5 +0000",
+        f"-{17 * 10**8} +0000",
+        " +0000",
+    ],
+    ids=["overflow", "very-long", "fullwidth-digits", "fraction", "negative", "none"],
+)
+def test_author_date_that_does_not_fit_is_one_error(tmp_path: Path, when: str) -> None:
+    root = tmp_path / "root"
+    acme(root)
+    write_commit(root / "bad", b"Add a note\n", when=when)
+    res = read(root)
+    assert [p for p, _ in res.errors] == ["bad"]
+    assert "not a whole commit record" in res.errors[0][1]
+    assert res.skipped == ["bad"]
+    assert {i.folder for i in res.items} == {"acme"}
+
+
+def test_author_date_comes_from_the_commit_object(tmp_path: Path) -> None:
+    # 2100-01-01T00:00:00Z as seconds since 1970.
+    when = f"{41024448 * 100} -0130"
+    write_commit(tmp_path / "acme", b"Add a note\n", when=when)
+    assert only_item(tmp_path).date == "2100-01-01T00:00:00Z"
+
+
+# The encoding header must be exactly a UTF-8 name: nothing more, no NUL.
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    ["UTF-8\x00x", "UTF-8 ", " utf8", "utf-8\t", "UTF-8\nencoding UTF-8", "UTF-８"],
+    ids=["nul", "space-after", "space-before", "tab", "repeated", "fullwidth"],
+)
+def test_encoding_header_that_is_not_exactly_utf8_is_held(
+    tmp_path: Path, encoding: str
+) -> None:
+    write_commit(tmp_path / "acme", b"Salary review\n", encoding=encoding)
+    item = only_item(tmp_path)
+    assert held_unreadable(item)
+    assert item.title == "Salary review"
+
+
+# Each field comes from raw bytes; the checks cover the author and the email.
+
+
+@pytest.mark.parametrize(
+    "author",
+    [
+        b"Test\tPerson <test.person@example.com>",
+        b"Test\x01Person <test.person@example.com>",
+        b"Test Person <test.person\x7f@example.com>",
+        b"Test\xc2\x85Person <test.person@example.com>",
+        b"Test\xe9Person <test.person@example.com>",
+    ],
+    ids=["tab", "soh", "del-in-email", "c1", "not-utf8"],
+)
+def test_author_with_a_control_character_or_bad_byte_is_held(
+    tmp_path: Path, author: bytes
+) -> None:
+    write_commit(tmp_path / "acme", b"Add the widget\n", author=author)
+    assert held_unreadable(only_item(tmp_path))
+
+
+def test_author_name_is_read_as_its_bytes(tmp_path: Path) -> None:
+    git(init(tmp_path / "acme"), "config", "i18n.commitEncoding", "latin1")
+    author = "Tëst Person <test.person@example.com>".encode()
+    write_commit(tmp_path / "acme", b"Add the widget\n", author=author)
+    item = only_item(tmp_path)
+    assert item.people == "Tëst Person <test.person@example.com>"
+    assert item.status == "indexed"
+
+
+def git_in(repo: Path, data: bytes, *args: str) -> str:
+    """Run git in `repo` with `data` on stdin; return its output."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(
+        [GIT, "-C", str(repo), *args], input=data, capture_output=True, env=env
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.decode("utf-8")
+
+
+def tree_of(repo: Path, *names: bytes) -> str:
+    """Write a tree with one file for each name (raw bytes); return its hash."""
+    blob = git_in(repo, b"x\n", "hash-object", "-w", "--stdin").strip()
+    lines = b"".join(b"100644 blob " + blob.encode() + b"\t" + n + b"\0" for n in names)
+    return git_in(repo, lines, "mktree", "-z").strip()
+
+
+def name_commit(root: Path, *names: bytes, message: bytes = b"Add a file\n") -> str:
+    """Commit a tree with the files `names` as the root commit of `root/acme`."""
+    repo = root / "acme"
+    if not (repo / ".git").exists():
+        init(repo)
+    return write_commit(repo, message, tree=tree_of(repo, *names))
+
+
+PAY_NAME = HoldRule("pay", ("salary", "payslip"), ("subject", "body", "name"), False)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        b"x\tsalary.txt",
+        b"\x01payslip.pdf",
+        b"a\nsalary.txt",
+        b"a\rsalary.txt",
+        b"\xe9salary.txt",
+        b"\xc2\x85payslip.pdf",
+    ],
+    ids=["tab", "soh", "newline", "cr", "not-utf8", "c1"],
+)
+def test_file_name_with_a_control_character_is_held(
+    tmp_path: Path, name: bytes
+) -> None:
+    name_commit(tmp_path, name)
+    item = only_item(tmp_path)
+    assert held_unreadable(item)
+    assert item.title == "Add a file"
+    # A name rule sees the hold word in the raw name.
+    item = only_item(tmp_path, PAY_NAME)
+    assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
+@pytest.mark.parametrize(
+    "name", ["salary.txt", "café salary.txt", "docs/annual salary 2026.txt"]
+)
+def test_file_name_rule_sees_the_raw_name(tmp_path: Path, name: str) -> None:
+    repo = init(tmp_path / "acme")
+    commit(repo, name, "Add a file")
+    item = only_item(tmp_path, PAY_NAME)
+    assert (item.status, item.rule, item.text) == ("held", "pay", "")
+
+
+def test_file_name_with_spaces_and_letters_is_read_as_it_is(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    commit(repo, 'docs/café menu "v2".txt', "Add the menu")
+    item = only_item(tmp_path)
+    assert item.text == 'Add the menu\ndocs/café menu "v2".txt'
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("core.quotePath", "true"),
+        ("diff.relative", "true"),
+        ("log.showRoot", "false"),
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.renames", "copies"),
+        ("diff.ignoreSubmodules", "all"),
+        ("log.diffMerges", "separate"),
+        ("format.pretty", "oneline"),
+        ("log.decorate", "full"),
+        ("diff.orderFile", "/dev/null"),
+    ],
+)
+def test_repo_config_does_not_change_the_file_names(
+    tmp_path: Path, key: str, value: str
+) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", key, value)
+    commit(repo, "docs/café menu.txt", "Add the menu")
+    git(repo, "mv", "docs/café menu.txt", "docs/menu.txt")
+    git(repo, "commit", "-q", "-m", "Move the menu")
+    items = by_title(read(tmp_path))
+    assert items["Add the menu"].text == "Add the menu\ndocs/café menu.txt"
+    assert items["Move the menu"].text == (
+        "Move the menu\ndocs/café menu.txt\ndocs/menu.txt"
+    )
+
+
+def test_root_commit_lists_its_files(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", "log.showRoot", "false")
+    commit(repo, "a.txt", "First")
+    assert only_item(tmp_path).text == "First\na.txt"
+
+
+def test_merge_commit_has_no_file_names(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", "log.diffMerges", "separate")
+    commit(repo, "a.txt", "First")
+    git(repo, "switch", "-q", "-c", "side")
+    commit(repo, "b.txt", "On side")
+    git(repo, "switch", "-q", "main")
+    commit(repo, "c.txt", "On main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+    items = by_title(read(tmp_path))
+    assert len(items) == 4
+    assert items["Merge side"].text == "Merge side"
+
+
+def test_message_from_the_commit_object_not_from_git_format(
+    tmp_path: Path,
+) -> None:
+    # git's %B would stop at the NUL; the reader reads the whole message.
+    write_commit(tmp_path / "acme", b"Add the widget\n\nSal\x00ary note\n")
+    item = only_item(tmp_path)
+    assert held_unreadable(item)
+    assert item.title == "Add the widget"
 
 
 def test_message_in_another_encoding_still_meets_the_rules(tmp_path: Path) -> None:
@@ -630,6 +880,11 @@ SAFE_CONFIG = (
     "core.askPass=",
     "i18n.logOutputEncoding=UTF-8",
     "i18n.commitEncoding=UTF-8",
+    "log.showRoot=true",
+    "diff.relative=false",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.ignoreSubmodules=none",
 )
 
 Calls = list[tuple[list[str], dict[str, str]]]

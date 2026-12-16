@@ -1018,17 +1018,25 @@ text, and a row that a `drop` decision now covers is removed.
   no system or global config, settings that override the repo config
   commands, no hooks and no network. It refuses a repo with a partial clone
   or a promisor remote, an include in its config, a link in its git dir, or
-  a git dir, commondir or alternate outside the source folder. Git output is
-  always read as UTF-8, whatever the repo config says: the reader overrides
-  the log output encoding and the commit encoding settings of the repo. A
-  commit that names another encoding in its header is held with
-  `unreadable-text` when no other rule matches, whatever its bytes are. So
-  is a commit whose bytes are not UTF-8, or whose message or fields have a
-  NUL or another control character (Cc, except tab, newline and carriage
-  return). Output that is not a whole commit record (a record without a full
-  commit hash, without a date, or with a time zone out of range) is an
-  error: the repo is one error entry, and it keeps its old rows; no commit
-  is left out without one.
+  a git dir, commondir or alternate outside the source folder. The reader
+  trusts no text that git formats for display. Every field is read from raw
+  bytes, whatever the repo config says: the message, the author, the
+  address and the date come from the commit object, and the names of the
+  changed files come from `git log -z`, separated by NUL and not quoted.
+  The reader overrides each repo setting that changes these outputs (the
+  encoding, quoted, relative or prefixed names, a root commit without its
+  files). A commit is held with `unreadable-text` when no other rule
+  matches, whatever its bytes are, if its `encoding` header is not exactly
+  `utf-8` or `utf8` (any case, nothing more, no NUL) or is there more than
+  once. So is a commit whose message, author, address or file names have
+  bytes that are not UTF-8, whose message has a NUL or another control
+  character (Cc, except tab, newline and carriage return), or whose author,
+  address or file names have any control character. Output that is not a
+  whole commit record (a record without a full commit hash or without whole
+  changes, or a commit object without an author line, with a date that is
+  not ASCII digits or does not fit a date, or with a time zone out of range)
+  is an error: the repo is one error entry, and it keeps its old rows; no
+  commit is left out without one.
 - **Files** (`kind = "files"`): a file tree. `ref` is the path relative to the
   source folder. Text comes from `.docx`, `.pdf`, `.pptx`, `.xlsx`, `.txt` and
   `.md`; each other type is indexed with no text. A `never_open` rule is
