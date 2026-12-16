@@ -239,7 +239,166 @@ def test_unreadable_commit_record_is_one_error(
     res = read(tmp_path)
     assert res.items == []
     assert [p for p, _ in res.errors] == ["acme"]
-    assert "cannot be read" in res.errors[0][1]
+    assert "not a whole commit record" in res.errors[0][1]
+    assert res.skipped == ["acme"]
+
+
+GOOD_HASH = "0123456789abcdef0123456789abcdef01234567"
+GOOD_DATE = "2026-01-15T10:00:00+02:00"
+
+
+def record(sha: str = GOOD_HASH, date: str = GOOD_DATE) -> str:
+    """Return one commit record as `_log` gives it."""
+    fields = f"{sha}\x00\x00Test Person\x00{OWNER}\x00{date}\x00Add a note\n\x00"
+    return f"\x1e{fields}\na.txt\n"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        record(sha="abc1234"),
+        record(sha=""),
+        record(sha=GOOD_HASH.upper()),
+        record(sha=f"{GOOD_HASH}0"),
+        record(sha=f"{GOOD_HASH} "),
+        record(date="yesterday"),
+        record(date=""),
+    ],
+)
+def test_record_without_a_full_hash_or_a_date_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    init(tmp_path / "acme")
+
+    def broken_log(gitdir: Path, repo: Path) -> str:
+        return record() + bad
+
+    monkeypatch.setattr(read_git_module, "_log", broken_log)
+    res = read(tmp_path)
+    assert res.items == []
+    assert [p for p, _ in res.errors] == ["acme"]
+    assert "not a whole commit record" in res.errors[0][1]
+    assert res.skipped == ["acme"]
+
+
+def test_record_with_a_sha256_hash_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init(tmp_path / "acme")
+    sha = "ab" * 32
+
+    def long_log(gitdir: Path, repo: Path) -> str:
+        return record(sha=sha)
+
+    monkeypatch.setattr(read_git_module, "_log", long_log)
+    res = read(tmp_path)
+    assert res.errors == []
+    assert [i.ref for i in res.items] == [f"acme@{sha}"]
+
+
+# A repo config can name another encoding for the log output. The reader reads
+# the output as UTF-8, whatever the repo config says.
+
+PAY_BODY = HoldRule("pay", ("salary",), ("subject", "body"), False)
+PAY_SUBJECT = HoldRule("pay", ("salary",), ("subject",), False)
+
+
+@pytest.mark.parametrize("key", ["i18n.logOutputEncoding", "i18n.commitEncoding"])
+@pytest.mark.parametrize("rule", [PAY_BODY, PAY_SUBJECT], ids=["body", "subject"])
+def test_repo_encoding_setting_does_not_change_the_output(
+    tmp_path: Path, key: str, rule: HoldRule
+) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", key, "utf-16")
+    sha = commit(repo, "a.txt", "Salary review\n\nThe new amount is 4242")
+    res = read(tmp_path, rules=(rule,))
+    assert res.errors == []
+    [item] = res.items
+    assert item.ref == f"acme@{sha}"
+    assert (item.status, item.rule, item.text) == ("held", "pay", "")
+    assert item.title == "Salary review"
+    assert item.date == "2026-01-15T08:00:00Z"
+    assert item.people == f"Test Person <{OWNER}>"
+
+
+@pytest.mark.parametrize("key", ["i18n.logOutputEncoding", "i18n.commitEncoding"])
+def test_repo_encoding_setting_with_two_commits(tmp_path: Path, key: str) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", key, "utf-16")
+    first = commit(repo, "a.txt", "Salary review\n\nThe new amount is 4242")
+    second = commit(repo, "b.txt", "Add the widget")
+    res = read(tmp_path, rules=(PAY_BODY,))
+    assert res.errors == []
+    items = {i.ref: i for i in res.items}
+    assert set(items) == {f"acme@{first}", f"acme@{second}"}
+    assert items[f"acme@{first}"].status == "held"
+    assert items[f"acme@{second}"].status == "indexed"
+    assert items[f"acme@{second}"].text == "Add the widget\nb.txt"
+
+
+def commit_bytes(repo: Path, name: str, message: bytes) -> str:
+    """Commit the file `name` with the raw bytes `message`; return the hash."""
+    (repo / name).write_text("x\n", encoding="utf-8")
+    note = repo.parent / f"{repo.name}-message.txt"
+    note.write_bytes(message)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-F", str(note), when="2026-01-15T10:00:00+02:00")
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def assert_unreadable(item: Item) -> None:
+    """Check that `item` is held as unreadable, with valid text in each field."""
+    assert item.date == "2026-01-15T08:00:00Z"
+    assert (item.status, item.rule, item.text) == ("held", "unreadable-text", "")
+    assert "UTF-8" in item.error
+    assert item.title == "Menu for the caf�"
+    assert item.people == f"Test Person <{OWNER}>"
+
+
+def test_message_in_latin1_is_held_as_unreadable(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", "i18n.commitEncoding", "latin1")
+    sha = commit_bytes(repo, "a.txt", "Menu for the café\n".encode("latin-1"))
+    res = read(tmp_path)
+    assert res.errors == []
+    [item] = res.items
+    assert item.ref == f"acme@{sha}"
+    assert_unreadable(item)
+
+
+def test_message_that_git_made_utf8_is_read(tmp_path: Path) -> None:
+    # With no commit encoding setting, git makes the bytes UTF-8 at commit.
+    repo = init(tmp_path / "acme")
+    commit_bytes(repo, "a.txt", "Menu for the café\n".encode("latin-1"))
+    [item] = read(tmp_path).items
+    assert (item.status, item.text) == ("indexed", "Menu for the café\na.txt")
+
+
+def test_commit_object_with_bytes_that_are_not_utf8_is_held(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    (repo / "a.txt").write_text("x\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    tree = git(repo, "write-tree").strip()
+    # 2026-01-15T10:00:00+02:00 as seconds since 1970.
+    seconds = 1768464 * 1000
+    who = f"Test Person <{OWNER}> {seconds} +0200"
+    raw = f"tree {tree}\nauthor {who}\ncommitter {who}\n\n".encode()
+    note = tmp_path / "object.txt"
+    note.write_bytes(raw + "Menu for the café\n".encode("latin-1"))
+    sha = git(repo, "hash-object", "-t", "commit", "-w", str(note)).strip()
+    git(repo, "update-ref", "refs/heads/main", sha)
+    res = read(tmp_path)
+    assert res.errors == []
+    [item] = res.items
+    assert item.ref == f"acme@{sha}"
+    assert_unreadable(item)
+
+
+def test_message_in_another_encoding_still_meets_the_rules(tmp_path: Path) -> None:
+    repo = init(tmp_path / "acme")
+    commit_bytes(repo, "a.txt", "Salary for the café\n".encode("latin-1"))
+    [item] = read(tmp_path, rules=(PAY_SUBJECT,)).items
+    assert (item.status, item.rule) == ("held", "pay")
 
 
 def test_text_is_cut_to_the_limit(tmp_path: Path) -> None:
@@ -328,6 +487,8 @@ SAFE_CONFIG = (
     "core.hooksPath=/dev/null",
     "core.sshCommand=false",
     "core.askPass=",
+    "i18n.logOutputEncoding=UTF-8",
+    "i18n.commitEncoding=UTF-8",
 )
 
 Calls = list[tuple[list[str], dict[str, str]]]
@@ -365,9 +526,27 @@ def test_git_runs_with_the_safe_env_and_config(
     assert pairs == set(SAFE_CONFIG)
     assert args.index("log") > max(i for i, a in enumerate(args) if a == "-c")
     assert "--no-show-signature" in args
+    assert "--encoding=UTF-8" in args
     assert "-C" not in args
     assert f"--git-dir={(repo / '.git').resolve()}" in args
     assert f"--work-tree={repo}" in args
+
+
+def test_commit_object_is_read_with_the_safe_env_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init(tmp_path / "acme")
+    git(repo, "config", "i18n.commitEncoding", "utf-16")
+    sha = commit(repo, "a.txt", "Add the widget")
+    calls = spy_on_git(monkeypatch)
+    [item] = read(tmp_path).items
+    assert item.title == "Add the widget"
+    [(args, env)] = [c for c in calls if "cat-file" in c[0]]
+    assert env == SAFE_ENV
+    pairs = {args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"}
+    assert pairs == set(SAFE_CONFIG)
+    assert args[-3:] == ["cat-file", "commit", sha]
+    assert f"--git-dir={(repo / '.git').resolve()}" in args
 
 
 def test_repo_fsmonitor_script_does_not_run(tmp_path: Path) -> None:

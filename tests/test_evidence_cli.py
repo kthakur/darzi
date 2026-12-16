@@ -15,8 +15,9 @@ import pytest
 import yaml
 
 from darzi.cli import main
+from darzi.evidence import read_git as read_git_module
 from darzi.evidence.read_git import GIT
-from tests.test_evidence_git import acme, commit, init
+from tests.test_evidence_git import acme, commit, git, init, record
 from tests.test_evidence_mail import emlx, message, put
 
 INBOX = "Acme.mbox/INBOX.mbox"
@@ -337,6 +338,59 @@ def test_index_refused_repo_keeps_its_old_rows(
     assert titles == {"First pgwidget change", "Second pgwidget change"}
 
 
+@pytest.mark.skipif(not Path(GIT).exists(), reason=f"no {GIT}")
+def test_index_repo_with_a_broken_record_keeps_its_old_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = git_root(tmp_path)
+    acme(tmp_path / "repos")
+    assert run(data, "index", "git-test") == 0
+
+    def short_hash(gitdir: Path, repo: Path) -> str:
+        return record(sha="abc1234")
+
+    monkeypatch.setattr(read_git_module, "_log", short_hash)
+    capsys.readouterr()
+    assert run(data, "index", "git-test") == 1
+    assert "not a whole commit record" in capsys.readouterr().err
+    assert run(data, "search", "widget OR typo OR install", "--json") == 0
+    rows = found(capsys)
+    assert {r["title"] for r in rows} == {
+        "Add the widget",
+        "Fix a typo",
+        "Write the install notes",
+    }
+    assert all(len(r["ref"]) == len("acme@") + 40 for r in rows)
+
+
+@pytest.mark.skipif(not Path(GIT).exists(), reason=f"no {GIT}")
+@pytest.mark.parametrize("key", ["i18n.logOutputEncoding", "i18n.commitEncoding"])
+@pytest.mark.parametrize("fields", ['["subject", "body"]', '["subject"]'])
+def test_index_repo_with_another_log_encoding_holds_pay_commits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str, fields: str
+) -> None:
+    data = git_root(tmp_path)
+    toml = data / "facts.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8")
+        + f'\n[[evidence.hold]]\nrule = "pay"\nwords = ["salary"]\nfields = {fields}\n',
+        encoding="utf-8",
+    )
+    repo = init(tmp_path / "repos" / "acme")
+    git(repo, "config", key, "utf-16")
+    first = commit(repo, "a.txt", "Salary review\n\nThe new amount is 4242")
+    second = commit(repo, "b.txt", "Add the widget")
+    assert run(data, "index", "git-test") == 0
+    assert "indexed 1, held 1," in capsys.readouterr().out
+    assert run(data, "search", "4242", "--json") == 0
+    assert found(capsys) == []
+    assert run(data, "held") == 0
+    out = capsys.readouterr().out
+    assert f"acme@{first}" in out and "Salary review" in out
+    assert run(data, "search", "widget", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == [f"acme@{second}"]
+
+
 def test_held_shows_the_ref_of_each_example(
     root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -401,9 +455,9 @@ def test_search_shows_no_control_characters(
     capsys.readouterr()
     assert run(root, "search", "pgwidget") == 0
     out = capsys.readouterr().out
-    # The index stores normalized text: the control character is gone.
+    # The index stores normalized text: the control character is a space.
     assert "\x1b" not in out
-    assert "pgwidget [31mred[0m done" in out
+    assert "pgwidget [31mred [0m done" in out
     # A row written by an earlier version still shows no control character.
     conn = sqlite3.connect(root.parent / "store" / "evidence.db")
     with conn:

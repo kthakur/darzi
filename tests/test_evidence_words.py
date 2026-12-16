@@ -59,14 +59,46 @@ def make_item(**change: Any) -> Item:
         "‎",  # left-to-right mark
         "‏",  # right-to-left mark
         "﻿",  # byte-order mark
+    ],
+)
+def test_normalize_removes_format_characters(mark: str) -> None:
+    assert normalize(f"sal{mark}ary") == "salary"
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
         "\x1b",  # escape
         "\x07",  # bell
         "\x7f",  # delete
         "\x00",  # NUL
+        "\x1e",  # record separator
+        "\x85",  # next line (C1)
     ],
 )
-def test_normalize_removes_format_and_control_characters(mark: str) -> None:
-    assert normalize(f"sal{mark}ary") == "salary"
+def test_normalize_makes_each_control_character_a_space(mark: str) -> None:
+    assert normalize(f"sal{mark}ary") == "sal ary"
+    assert normalize(f"ｓａｌ{mark}ary") == "sal ary"
+
+
+def test_control_character_separates_words_for_the_rule_and_the_index(
+    tmp_path: Path,
+) -> None:
+    text = "08:00\x00Salary review"
+    assert match_rule([PAY], {"body": text}) is PAY
+    conn = open_index(tmp_path / "e.db")
+    replace_source(conn, "mail-test", [make_item(text=text)])
+    assert [i.ref for i in search(conn, "salary")] == ["m1"]
+    # The safety net finds the word too: the row goes in with no rule (as
+    # when the matcher misses it), and the net holds it.
+    conn = open_index(tmp_path / "net.db")
+
+    def check(c: sqlite3.Connection) -> None:
+        safety_net(c, "mail-test", [PAY], [])
+
+    replace_source(conn, "mail-test", [make_item(text=text)], check=check)
+    row = _rows(conn)["m1"]
+    assert (row.status, row.rule, row.text) == ("held", "pay", "")
 
 
 def test_normalize_keeps_tab_newline_and_carriage_return() -> None:

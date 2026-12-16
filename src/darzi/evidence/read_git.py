@@ -5,18 +5,20 @@ The reader reads each repo in the source folder whose name matches an
 reads.
 """
 
+import dataclasses
 import fnmatch
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 from darzi.evidence import Item, ReadResult, source_failed
 from darzi.evidence.config import HoldRule, SourceConfig
-from darzi.evidence.rules import Decision, apply, match_rule
+from darzi.evidence.rules import UNREADABLE_TEXT, Decision, apply, match_rule
 from darzi.paths import exists, is_dir
 
 GIT = "/usr/bin/git"
@@ -45,6 +47,8 @@ _SAFE_CONFIG = (
     "core.hooksPath=/dev/null",
     "core.sshCommand=false",
     "core.askPass=",
+    "i18n.logOutputEncoding=UTF-8",
+    "i18n.commitEncoding=UTF-8",
 )
 # A repo config with one of these keys is refused: a partial clone or a
 # promisor remote can make git fetch, and an include can set either one.
@@ -59,15 +63,40 @@ _VERSION = re.compile(r"git version (\d+)\.(\d+)")
 _FIX_REPO = "Fix the repo, or take it out of include."
 
 # One record per commit: RS, then the fields with NUL between them, then a
-# NUL. `--name-only` puts the changed file names after the last NUL.
+# NUL. `--name-only` puts the changed file names after the last NUL. `%e` is
+# the encoding that the commit names in its header ("" for none).
 _RS = "\x1e"
 _FS = "\x00"
-_FORMAT = "--format=%x1e%H%x00%an%x00%ae%x00%ad%x00%B%x00"
+_FIELDS = 6
+_FORMAT = "--format=%x1e%H%x00%e%x00%an%x00%ae%x00%ad%x00%B%x00"
+# The output is UTF-8, whatever the repo config says: this option and two
+# settings of _SAFE_CONFIG override the log output encoding and the commit
+# encoding settings of the repo. The reader reads the bytes as UTF-8. A byte
+# that is not UTF-8 becomes a surrogate escape (U+DC80 to U+DCFF), so the
+# reader knows that the commit does not decode.
+_UTF8 = "--encoding=UTF-8"
+# A commit that names another encoding in its header: git converts all of the
+# commit from that encoding before it fills in the format, and the result can
+# be wrong text, or no author and no date. For such a commit the reader reads
+# the commit object itself (`git cat-file commit`) and reads its bytes as
+# UTF-8.
+_UTF8_NAMES = frozenset(("", "utf-8", "utf8"))
+_AUTHOR = re.compile(r"author (.*) <(.*)> (\d+) ([+-])(\d\d)(\d\d)")
+_ESCAPED = re.compile("[\udc80-\udcff]")
+_HASH = re.compile("[0-9a-f]{40}|[0-9a-f]{64}")
+_UNDECODED_NOTE = (
+    "commit does not decode as UTF-8, so the hold rules cannot check it; "
+    "decide to release"
+)
 
 
 @dataclass(frozen=True)
 class _Commit:
-    """One commit as `git log` gives it."""
+    """One commit as `git log` gives it.
+
+    `undecoded` is True when bytes of the commit are not UTF-8; then each
+    such byte in the fields is U+FFFD.
+    """
 
     hash: str
     author: str
@@ -75,10 +104,15 @@ class _Commit:
     date: str
     message: str
     files: tuple[str, ...]
+    undecoded: bool = False
 
 
 class _GitFailed(Exception):
     """`git log` did not run, or exited with a code other than 0."""
+
+
+class _BadOutput(Exception):
+    """The output of `git log` is not a list of whole commit records."""
 
 
 class _Refused(Exception):
@@ -110,8 +144,14 @@ def _git_env() -> dict[str, str]:
     return dict(_SAFE_ENV)
 
 
-def _git(args: list[str], cwd: str | None = None) -> "subprocess.CompletedProcess[str]":
-    """Run GIT with `args` and the safe environment, or raise _GitFailed."""
+def _git(
+    args: list[str], cwd: str | None = None, errors: str = "replace"
+) -> "subprocess.CompletedProcess[str]":
+    """Run GIT with `args` and the safe environment, or raise _GitFailed.
+
+    The output is read as UTF-8; `errors` says what a byte that is not
+    UTF-8 becomes.
+    """
     try:
         return subprocess.run(
             [GIT, *args],
@@ -119,7 +159,7 @@ def _git(args: list[str], cwd: str | None = None) -> "subprocess.CompletedProces
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace",
+            errors=errors,
             stdin=subprocess.DEVNULL,
             env=_git_env(),
             cwd=cwd,
@@ -332,76 +372,139 @@ def _git_dir(root: Path, repo: Path) -> Path:
     return gitdir
 
 
+def _run_git(gitdir: Path, repo: Path, what: str, args: list[str]) -> str:
+    """Run git on `gitdir` with the safe config and `args`; return its output.
+
+    The output is read as UTF-8; a byte that is not UTF-8 is a surrogate
+    escape. Raise _GitFailed when git exits with a code other than 0.
+    """
+    safe = [arg for pair in _SAFE_CONFIG for arg in ("-c", pair)]
+    head = [f"--git-dir={gitdir}", f"--work-tree={repo}", *safe]
+    done = _git([*head, *args], cwd="/", errors="surrogateescape")
+    if done.returncode != 0:
+        lines = _clean(done.stderr).strip().splitlines()
+        why = lines[-1] if lines else f"exit code {done.returncode}"
+        raise _GitFailed(f"{what} failed: {why}")
+    return done.stdout
+
+
 def _log(gitdir: Path, repo: Path) -> str:
     """Return the output of `git log` for `gitdir`, or raise _GitFailed."""
-    safe = [arg for pair in _SAFE_CONFIG for arg in ("-c", pair)]
     args = [
-        f"--git-dir={gitdir}",
-        f"--work-tree={repo}",
-        *safe,
         "log",
         "--all",
         "--no-color",
         "--no-show-signature",
+        _UTF8,
         "--date=iso-strict",
         _FORMAT,
         "--name-only",
     ]
-    done = _git(args, cwd="/")
-    if done.returncode != 0:
-        lines = done.stderr.strip().splitlines()
-        why = lines[-1] if lines else f"exit code {done.returncode}"
-        raise _GitFailed(f"git log failed: {why}")
-    return done.stdout
+    return _run_git(gitdir, repo, "git log", args)
 
 
-def _records(out: str) -> tuple[list[str], bool]:
-    """Return the commit records of `out`, and True when a bad part is left.
+def _object(gitdir: Path, repo: Path, sha: str) -> str:
+    """Return the commit object `sha` as it is, or raise _GitFailed."""
+    return _run_git(gitdir, repo, "git cat-file", ["cat-file", "commit", sha])
+
+
+def _clean(text: str) -> str:
+    """Return `text` with each surrogate escape made U+FFFD."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _records(out: str) -> list[str]:
+    """Return the commit records of `out`, or raise _BadOutput.
 
     A message or an author name can hold the byte RS, so a split on RS can
     cut one record in parts. No field holds a NUL (git cuts `%B` at a NUL),
-    so a whole record has 5 NULs: the parts are joined again, with RS, until
-    the record has them. Parts left at the end with too few NULs are bad.
+    so a whole record has _FIELDS NULs: the parts are joined again, with RS,
+    until the record has them. Parts left at the end with too few NULs are
+    bad, and so is text before the first RS.
     """
+    if out and not out.startswith(_RS):
+        raise _BadOutput("the output does not start with a record")
     records: list[str] = []
     part = ""
     for piece in out.split(_RS)[1:]:
         part = f"{part}{_RS}{piece}" if part else piece
-        if part.count(_FS) >= 5:
+        if part.count(_FS) >= _FIELDS:
             records.append(part)
             part = ""
-    return records, bool(part)
+    if part:
+        raise _BadOutput("the end of the output is not a whole record")
+    return records
 
 
-def _commits(out: str) -> tuple[list[_Commit], bool]:
+def _from_object(text: str) -> tuple[str, str, str, str]:
+    """Return the author, the address, the date and the message of a commit.
+
+    `text` is the commit object as `git cat-file commit` gives it: header
+    lines, an empty line, then the message. Raise _BadOutput when it has no
+    author line.
+    """
+    head, _, message = text.partition("\n\n")
+    for line in head.split("\n"):
+        found = _AUTHOR.fullmatch(line)
+        if found is not None:
+            break
+    else:
+        raise _BadOutput("a commit object has no author line")
+    name, email, seconds, sign, hours, minutes = found.groups()
+    offset = timedelta(hours=int(hours), minutes=int(minutes))
+    zone = timezone(-offset if sign == "-" else offset)
+    try:
+        when = datetime.fromtimestamp(int(seconds), tz=zone)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise _BadOutput("a commit object has no date") from exc
+    return name, email, when.isoformat(), message
+
+
+def _commits(out: str, read_object: Callable[[str], str]) -> list[_Commit]:
     """Return the commits in the output `out` of `_log`, in git's order.
 
-    The second value is True when the end of `out` is not a whole record.
+    `read_object(hash)` returns the commit object of a commit that names an
+    encoding other than UTF-8: its author, date and message come from the
+    object. Raise _BadOutput when a record is not a whole commit record: its
+    hash is not a full lowercase hash (40 or 64 hex digits), or its date is
+    not an ISO 8601 date.
     """
-    records, bad = _records(out)
     commits: list[_Commit] = []
-    for record in records:
-        fields = record.split(_FS, 5)
-        files = tuple(f for f in fields[5].splitlines() if f.strip())
+    for record in _records(out):
+        fields = record.split(_FS, _FIELDS)
+        sha = fields[0]
+        if _HASH.fullmatch(sha) is None:
+            raise _BadOutput("a record has no full commit hash")
+        files = fields[_FIELDS]
+        if fields[1].strip().lower() in _UTF8_NAMES:
+            author, email, date, message = fields[2:_FIELDS]
+        else:
+            author, email, date, message = _from_object(read_object(sha))
+        if _date(date) is None:
+            raise _BadOutput("a record has no date")
+        undecoded = any(
+            _ESCAPED.search(f) is not None for f in (author, email, message, files)
+        )
         commits.append(
             _Commit(
-                hash=fields[0],
-                author=fields[1],
-                email=fields[2],
-                date=fields[3],
-                message=fields[4].strip(),
-                files=files,
+                hash=sha,
+                author=_clean(author),
+                email=_clean(email),
+                date=date,
+                message=_clean(message).strip(),
+                files=tuple(f for f in _clean(files).splitlines() if f.strip()),
+                undecoded=undecoded,
             )
         )
-    return commits, bad
+    return commits
 
 
-def _date(text: str) -> str:
-    """Return the ISO 8601 date `text` in UTC, or "" when it is not a date."""
+def _date(text: str) -> str | None:
+    """Return the ISO 8601 date `text` in UTC, or None when it is not a date."""
     try:
         when = datetime.fromisoformat(text)
     except ValueError:
-        return ""
+        return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
     return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -451,7 +554,7 @@ def _item(
         source=src.id,
         kind="commit",
         ref=ref,
-        date=_date(c.date),
+        date=_date(c.date) or "",
         title=title,
         people=author,
         folder=name,
@@ -485,10 +588,13 @@ def read_git(
     Each folder in `src.path` whose name matches a glob in `src.include` is
     read with `git log --all`. A git older than 2.44 is one error entry, and
     the reader reads nothing (`failed`). A repo that the reader refuses (see
-    `_git_dir`), or a `git log` that fails, is one error entry, and its name
-    goes in `skipped`. Output that is not a whole commit record is one error
-    entry. The text of an item goes into the item only through the owner's
-    decisions (`apply`).
+    `_git_dir`), a `git log` that fails, and output that is not a whole
+    commit record (a record with no full commit hash or no date) are each one
+    error entry, and the name of the repo goes in `skipped`, so its old rows
+    stay. The output is read as UTF-8, whatever the repo config says; a
+    commit whose bytes are not UTF-8 and that no rule matches is held with
+    the rule `unreadable-text`. The text of an item goes into the item only
+    through the owner's decisions (`apply`).
     """
     where = str(src.path)
     if src.kind != "git":
@@ -528,25 +634,31 @@ def read_git(
         repo = src.path / name
         try:
             gitdir = _git_dir(root, repo)
-            out = _log(gitdir, repo)
+            commits = _commits(_log(gitdir, repo), partial(_object, gitdir, repo))
         except (_Refused, _GitFailed) as exc:
             result.errors.append(
                 (name, f"The repo {name}: {exc}. {_FIX_REPO} Its old rows stay.")
             )
             result.skipped.append(name)
             continue
-        commits, bad = _commits(out)
-        if bad:
+        except _BadOutput as exc:
             result.errors.append(
                 (
                     name,
-                    f"The repo {name}: the end of the git log output cannot be "
-                    f"read as a commit. The reader skips it. {_FIX_REPO}",
+                    f"The repo {name}: the git log output is not a whole commit "
+                    f"record ({exc}). {_FIX_REPO} Its old rows stay.",
                 )
             )
+            result.skipped.append(name)
+            continue
         for c in commits:
             item, fields = _item(src, name, c, owners, text_limit)
-            kept = apply(item, match_rule(rules, fields), decisions)
+            rule = match_rule(rules, fields)
+            if rule is None and c.undecoded:
+                # Fail closed: the rules did not see the commit as it is.
+                rule = UNREADABLE_TEXT
+                item = dataclasses.replace(item, error=_UNDECODED_NOTE)
+            kept = apply(item, rule, decisions)
             if kept is not None:
                 result.items.append(kept)
     return result

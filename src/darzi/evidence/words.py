@@ -31,18 +31,21 @@ _NOT_WORD_AFTER = r"(?![^\W_])"
 
 
 @cache
-def _tables() -> tuple[dict[int, None], dict[int, None]]:
+def _tables() -> tuple[dict[int, str | None], dict[int, None]]:
     """Return the translate tables: format and control characters, and marks.
 
-    The first table removes Unicode categories Cf and Cc (but not tab,
-    newline and carriage return). The second removes category Mn.
+    The first table removes Unicode category Cf and makes each character of
+    category Cc a space (but not tab, newline and carriage return, which
+    stay). The second removes category Mn.
     """
-    hidden: dict[int, None] = {}
+    hidden: dict[int, str | None] = {}
     marks: dict[int, None] = {}
     for code in range(sys.maxunicode + 1):
         category = unicodedata.category(chr(code))
-        if category in ("Cf", "Cc") and chr(code) not in _KEPT_CONTROLS:
+        if category == "Cf":
             hidden[code] = None
+        elif category == "Cc" and chr(code) not in _KEPT_CONTROLS:
+            hidden[code] = " "
         elif category == "Mn":
             marks[code] = None
     return hidden, marks
@@ -53,10 +56,11 @@ def normalize(text: str) -> str:
 
     Removes each format character (Unicode category Cf: zero-width spaces and
     joiners, the word joiner, the soft hyphen, direction marks, the
-    byte-order mark) and each control character (category Cc) other than
-    tab, newline and carriage return; then applies Unicode NFKC, so that
-    fullwidth forms and composed or decomposed accents are the same. The
-    removal comes first, so an accent after a removed character composes.
+    byte-order mark) and makes each control character (category Cc) other
+    than tab, newline and carriage return one space, so that it separates
+    words; then applies Unicode NFKC, so that fullwidth forms and composed or
+    decomposed accents are the same. The removal comes first, so an accent
+    after a removed character composes.
     """
     hidden, _ = _tables()
     out = text.translate(hidden)

@@ -951,9 +951,9 @@ letter case ignored. The first rule that matches applies.
 
 - Normalization: one function makes the text that the hold rules see and the
   text that the index stores. It removes format characters (Unicode Cf: zero-width
-  spaces and joiners, the soft hyphen, direction marks, the byte-order mark) and
-  control characters (Cc, except tab, newline and carriage return), then applies
-  Unicode NFKC.
+  spaces and joiners, the soft hyphen, direction marks, the byte-order mark),
+  makes each control character (Cc, except tab, newline and carriage return,
+  which stay) one space, so that it separates words, then applies Unicode NFKC.
 - Whole word: a word is a run of letters and digits (Unicode L* and N*); each
   other character, `_` and `-` too, separates words, and diacritics are ignored.
   This is the word model of the index's FTS5 `unicode61` tokenizer; where the two
@@ -1018,9 +1018,15 @@ text, and a row that a `drop` decision now covers is removed.
   no system or global config, settings that override the repo config
   commands, no hooks and no network. It refuses a repo with a partial clone
   or a promisor remote, an include in its config, a link in its git dir, or
-  a git dir, commondir or alternate outside the source folder. Output that is
-  not a whole commit record is one error entry; no commit is left out
-  without one.
+  a git dir, commondir or alternate outside the source folder. Git output is
+  always read as UTF-8, whatever the repo config says: the reader overrides
+  the log output encoding and the commit encoding settings of the repo. A
+  commit that names another encoding in its header is read from its commit
+  object, as UTF-8. A commit whose bytes are not UTF-8 is held with
+  `unreadable-text` when no other rule matches. Output that is not a whole
+  commit record (a record without a full commit hash, or without a date) is
+  an error: the repo is one error entry, and it keeps its old rows; no
+  commit is left out without one.
 - **Files** (`kind = "files"`): a file tree. `ref` is the path relative to the
   source folder. Text comes from `.docx`, `.pdf`, `.pptx`, `.xlsx`, `.txt` and
   `.md`; each other type is indexed with no text. A `never_open` rule is

@@ -86,7 +86,7 @@ def test_stored_text_is_normalized(tmp_path: Path) -> None:
     assert row.title == "Pay note"
     assert row.people == "Test Person"
     assert row.attachments == "slip.pdf"
-    assert row.text == "salary [31mred café\ttab"
+    assert row.text == "salary  [31mred café\ttab"
     assert [i.ref for i in search(conn, "salary")] == ["m4"]
 
 
