@@ -252,7 +252,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts evidence index SOURCE_ID` | Runs the reader for the `kind` of that source, then replaces the rows of that source in the evidence index. Prints the counts: indexed, held, metadata, dropped, errors. Exit code 1 when errors > 0. | New (E-6, section 16) |
 | `facts evidence held [--source ID]` | Groups the `held` rows by source and rule. For each group, prints the count, the first and last date, and up to 5 example titles, each with its `ref`. | New (E-6, section 16) |
 | `facts evidence decide SOURCE_ID RULE ACTION [--ref REF]` | Records one owner decision in `evidence-decisions.yaml`. ACTION is `read`, `metadata` or `drop`. Exit code 2 for an unknown source, rule or action. | New (E-6, section 16) |
-| `facts evidence search QUERY [--source ID] [--from YYYY-MM] [--to YYYY-MM] [--status S] [--limit N] [--json]` | Searches the evidence index (read only). Prints date, source, title, people, `ref` and the first 200 characters of text. | New (E-6, section 16) |
+| `facts evidence search QUERY [--source ID] [--from YYYY-MM] [--to YYYY-MM] [--status S] [--limit N] [--json]` | Searches the evidence index (read only). Prints date, source, title, people, `ref` and the first 200 characters of text. It never returns a `held` row, so `--status held` returns no rows; `facts evidence held` lists the held items. | New (E-6, section 16) |
 | `facts evidence check PAGE.md` | Checks the tags of one record page against the evidence index (read only) and the data root. | New (E-6, section 16) |
 | `facts commit-run RUN [-m MSG]` | Makes one git commit on the current branch that holds only the files of `RUN`. Refuses (exit code 2, no commit, no change to the git index) a data root that is not the top folder of a git work tree, a run folder that is not a real `applications/<run>` folder with no link, a held run lock, a merge, rebase, cherry-pick or revert in progress, a staged or changed tracked path outside `RUN` (both names of a rename count), and each path named `answers.yaml`. W-16: an unstaged change in another run folder (`applications/<other>/`) is permitted and stays in the work tree, so a batch of runs commits one run at a time; a path staged in the index outside `RUN` is still refused, also in another run folder. Exit code 1 and no commit for an error of `facts validate`, or, when `manifest.json` exists, a file whose hash is not its manifest hash or another entry in `out/`. No change in `RUN`: exit code 0 and no commit. It does not push, does not open a pull request and does not change the branch. | New (W-15) |
 
@@ -436,7 +436,9 @@ and such an approval fails closed.
   to `::1`. FAIL also when the entry for `<rp_id>:443` has no handler for `/`,
   or when Tailscale serves a non-empty Text, Redirect or Path for `/`. WARN
   when there is no entry for `<rp_id>:443`, no Tailscale program, or doctor
-  cannot tell the status shape or the proxy address.
+  cannot tell the status shape or the proxy address. Doctor reads the
+  foreground serve configs (`Foreground`) before the background config
+  (`Web`), in the same order as Tailscale.
 - `allowed_signers` lists each key of the signer with its fingerprint and marks
   the passkey. "signer history" accepts a run signed by any key of the signer.
 
@@ -1096,7 +1098,9 @@ Run from the data root. Section 6 lists them.
   prints `{"schema_version": 1, "command": "evidence search", "items": [...]}`.
   `--from` and `--to`
   match the start of the date (a prefix), both months included. Search text
-  that is not valid FTS5 is invalid input (exit code 2).
+  that is not valid FTS5 is invalid input (exit code 2). Search never returns
+  a `held` row, so `--status held` returns no rows; `facts evidence held`
+  lists the held items.
 - `facts evidence check PAGE.md`: the page check, below.
 
 `search` and `check` open the index read only. The README section on the

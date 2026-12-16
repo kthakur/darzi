@@ -332,7 +332,7 @@ def test_export_empty_location_is_null(
 
 
 def test_portfolio_items_still_go_on_the_resume(selection: dict[str, Any]) -> None:
-    """`exclude_from: [portfolio]` leaves the resume path as it is."""
+    """`exclude_from: [portfolio]` leaves the résumé path as it is."""
     master = copy.deepcopy(MASTER)
     acme = next(r for r in master["roles"] if r["id"] == "acme")
     acme["exclude_from"] = ["portfolio"]

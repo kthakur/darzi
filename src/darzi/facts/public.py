@@ -90,7 +90,7 @@ def portfolio_copy(public: dict[str, Any]) -> dict[str, Any]:
 
     For a portfolio site. Roles, projects and bullets with `portfolio` in
     `exclude_from` are left out. The public copy itself keeps them, because a
-    resume may still use them.
+    résumé may still use them.
     """
     data = copy.deepcopy(public)
     for section in ENTRY_SECTIONS:

@@ -8,6 +8,19 @@
 - New option `facts public --portfolio`. It prints the public copy without
   each item that has `portfolio` in `exclude_from`, for a portfolio site. It
   refuses private data in the same way as `facts public`.
+- Evidence index (#89): `facts evidence search` does not find a `held` row by
+  its title or people, and never returns a `held` row. The title and people
+  stay in the index, so `facts evidence held` still prints the titles. The
+  next `facts evidence index` upgrades an older index file one time. So
+  `search --status held` returns no rows: use `facts evidence held` to list
+  the held items.
+- `facts commit-run` (W-16, #54) permits an unstaged change in another run
+  folder (`applications/<other>/`), so a batch of runs commits one run at a
+  time. A path staged outside `RUN` is still refused, also in another run
+  folder.
+- `facts doctor`, check "Tailscale Serve" (#67): doctor reads the foreground
+  serve configs before the background config, in the same order as
+  Tailscale.
 
 ## 0.3.0 (11 December 2026)
 
