@@ -1,6 +1,6 @@
 # Darzi: specification for the rebuild
 
-Version 0.3, 2026-11-15. This file is public. It contains no personal data.
+Version 0.4, 2026-12-16. This file is public. It contains no personal data.
 
 Darzi ("tailor") turns one job post into a checked, approved résumé and cover
 letter, and then prepares the application form. A coding agent does the writing.
@@ -98,6 +98,7 @@ src/darzi/
   schemas/     master, rules, selection, answers, requirements (*.schema.json, package data)
   workflows/   apply.md
   config.py    reads facts.toml
+  (platform)   the one module with the Windows methods (section 15)
   doctor.py
   cli.py       console script `facts`
 tests/
@@ -187,7 +188,8 @@ copy_to = ""                         # optional folder that syncs to the phone
 
 `[handover] copy_to`: only `facts finalize RUN --handover` uses it. An empty
 text means no copy. A relative path is relative to the data root; `~/` is the
-home folder of the user in the system user database, not `HOME`. The folder
+home folder of the user in the system user database, not `HOME` (on
+Windows, section 15, G-4). The folder
 must exist (darzi does not make it), must be a writable folder, and its real
 path must be outside the data root (and the data root not inside it); else the
 command gives exit code 2 before it builds anything. After the commit, darzi
@@ -272,14 +274,16 @@ Rules:
 - It writes an approval record and then signs it with the owner's private key.
 - A shared secret is not permitted. The verifier runs in the agent's shell, so a
   process that can verify with a shared secret can also sign. Use a key pair.
-- The signature tool is OpenSSH, which is on macOS and Linux:
+- The signature tool is OpenSSH, which is on macOS and Linux, and on Windows
+  (section 15.1):
   - Sign: `ssh-keygen -Y sign -f <key> -n <namespace> <record>` makes `<record>.sig`.
   - Verify: `ssh-keygen -Y verify -f <allowed_signers> -I <signer> -n <namespace> -s <record>.sig < <record>`.
   - These two commands were tested with OpenSSH 8.9 on Linux: a changed record
     and a key that is not in `allowed_signers` both fail. Confirm them on macOS.
 - For the sign call, remove `SSH_AUTH_SOCK`, `SSH_ASKPASS` and
   `SSH_ASKPASS_REQUIRE` from the environment. Then only a passphrase typed at
-  the terminal can open the key.
+  the terminal can open the key. On Windows, removing `SSH_AUTH_SOCK` is not
+  enough; section 15, G-1, gives the method.
 - The record is JSON:
 
 ```json
@@ -468,8 +472,9 @@ What the passkey path does not protect against:
 - One prompt for each target: five runs need five taps.
 
 Windows: the passkey path is not available on Windows yet. The approval
-server needs `fcntl` and a Unix socket. On Windows, the passphrase path is the
-only path that signs.
+server needs `fcntl`, `fork` and a Unix socket. Section 15 (G-12 to G-16)
+gives the Windows method for each. Until that build, the passphrase path is
+the only path that signs on Windows.
 
 The hand-over path has no signature, and that is on purpose:
 
@@ -552,7 +557,8 @@ class Renderer(Protocol):
   no record other than the one scratch record, `frontend_url` and
   `backend_url` must be `http` on a loopback address, the CLI runs with an
   empty `DATABASE_URL` and with `uv run --no-sync`, and a lock file in the
-  system temporary folder stops two renders at the same time.
+  system temporary folder stops two renders at the same time (on Windows,
+  section 15, G-7).
 - Resume Matcher can change the JSON when it stores it. So the adapter does not
   compare JSON. The round-trip check decides.
 
@@ -682,7 +688,7 @@ Two privacy gates:
   gives an empty list.
 
 CI runs on GitHub-hosted runners only. Never connect a self-hosted runner to
-this repo.
+this repo. A `windows-latest` job runs the full test suite (section 15.4).
 
 ## 11. Work items
 
@@ -881,6 +887,285 @@ Limits to state in the README:
 Tests: a quote that is not in the post; an evidence id that does not exist; a
 hard requirement that is not met gives red; the two limits of the colours; an
 `unknown` hard requirement does not change the colour.
+
+## 15. Windows
+
+darzi runs natively on Windows 10 22H2 and later and on Windows 11, with the
+same guarantees as on macOS and Linux. This section is the specification of
+that build, a later epic. Until that build, darzi does not run on Windows.
+This section is the source of truth for each Windows difference. On macOS and
+Linux, nothing in this section changes the behavior.
+
+General rules:
+
+- All Windows code is in one platform module (section 4). Each other module
+  calls that module and has no test of the system of its own.
+- A guard is never weaker on Windows to make the port easier. Where Windows
+  cannot give the same guarantee, this section says so (15.3), and the
+  difference goes in the README.
+- No Windows method reads an environment variable that the macOS and Linux
+  method does not read. An environment variable is not a source of a path, a
+  user or a program on either system.
+- The tools stay deterministic, and there is no new network call (section 6).
+- darzi writes its output (stdout and stderr) as UTF-8 on each system. On
+  Windows, Python uses the code page of the system for a pipe, which cannot
+  show each character of a résumé.
+- Where this section names no Windows method, the open points of 15.7 apply.
+  The build does not guess a method.
+
+### 15.1 What the owner installs on Windows
+
+| Program | Where darzi looks | Note |
+|---|---|---|
+| OpenSSH with `ssh-keygen -Y` | `<System folder>\OpenSSH\` (the one in the system), then `<Program Files>\OpenSSH\` (Win32-OpenSSH from Microsoft) | `-Y sign` and `-Y verify` need OpenSSH 8.1 or later. The OpenSSH in some Windows 10 builds is 7.7, so the owner installs Win32-OpenSSH. The passkey path needs 8.2 or later (section 7). |
+| LibreOffice | `<Program Files>\LibreOffice\program\soffice.exe` | No other path. |
+| Git for Windows, 2.44 or later | `<Program Files>\Git\cmd\git.exe` | Only `facts commit-run` (G-17) and the git reader of section 16 (G-18) use it. No other path. |
+| Tailscale | `<Program Files>\Tailscale\tailscale.exe` | Only the passkey path uses it. `doctor` reads its status. No other path. |
+| Python 3.12.4 or later | The interpreter that runs darzi | An older Python does not make a private temporary folder on Windows (G-22). |
+| A Windows console | Windows Terminal, PowerShell or Command Prompt | A program that is not a Windows console (for example the mintty window of Git Bash) is not a terminal for `facts approve` and `facts passkey enroll` (15.2, G-3). |
+
+`<System folder>` and `<Program Files>` come from the Windows known-folder
+function (`SHGetKnownFolderPath`), not from `%SystemRoot%`, `%ProgramFiles%`
+or `PATH`. A process can change an environment variable; it cannot change a
+known folder of the system without administrator rights.
+
+### 15.2 The security guards
+
+Each guard has one guarantee. The guarantee is the same on each system. Only
+the method changes. The macOS and Linux column gives the method of the code on
+`main` now.
+
+| ID | Guarantee | macOS and Linux | Windows |
+|---|---|---|---|
+| G-1 | `facts approve` never signs through an agent. Only the key file, opened with a passphrase that the owner types, can sign. | Remove `SSH_AUTH_SOCK`, `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` from the environment of the sign call and of the verify call. | Remove `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE`. Set `SSH_AUTH_SOCK` to `\\.\pipe\darzi-no-agent`, a pipe that no program serves. Removing it is not enough: Win32-OpenSSH sets it to the pipe of the ssh-agent service when it is not set, and `ssh-keygen -Y sign` tries the agent before the key file. |
+| G-2 | A program that darzi starts is the program that the spec names, not a program that a changed `PATH` or a file in the current folder gives. | Fixed absolute paths: `/usr/bin/ssh-keygen`, `/usr/bin/ssh`, `/usr/bin/ssh-add`, `/usr/bin/env`, `/usr/bin/git`, the LibreOffice paths of `render/pages.py` and the Tailscale paths of `doctor.py`. The approval server runs with `sys.executable -I`. | The fixed paths of 15.1. `ssh.exe` and `ssh-add.exe` must be in the same folder as the `ssh-keygen.exe` that darzi uses. For the renderer, darzi finds `uv.exe` on `PATH` itself, refuses a result in the current folder or in the data root, and starts it by its absolute path (Windows looks in the current folder first for a name with no path). `env` is not used: darzi gives the child process a copy of the environment with the same three changes. The approval server runs with `sys.executable -I`, as on macOS and Linux. |
+| G-3 | `facts approve` and `facts passkey enroll` refuse when stdin is not a terminal. (This test is not the real guard. The passphrase of G-1 and the passkey with user verification are.) | `isatty()` on stdin. | The console mode of the stdin handle (`GetConsoleMode`) must be readable. `isatty()` is not used: on Windows it is also true for the `NUL` device and for a serial port. |
+| G-4 | `~/` in `[approval] key` and in `[handover] copy_to` is the home folder of the user in the system user database, not a folder from an environment variable. | `pwd.getpwuid(os.getuid()).pw_dir`. `HOME` is not read. Exception: `[evidence] index` and `[[evidence.source]] path` use `Path.expanduser()`, which reads `HOME` (15.7, O-3). | The profile folder that Windows records for the security identifier (SID) of the current user: `ProfileImagePath` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\<SID>`. Only an administrator can change it. `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH` and `Path.home()` are not used. A value that holds `%` is refused. The same method applies to `[evidence] index` and `[[evidence.source]] path`: on Windows, `Path.expanduser()` reads `USERPROFILE`, so darzi does not use it. |
+| G-5 | `doctor` reports FAIL when another user can use the private key, or when the key does not belong to the current user. | The owner of the file is the current user, and the mode has no group or other bit (`& 0o077` is 0). | The owner of the file is the SID of the current user. Each entry of the access list (DACL) that gives access names the current user, `SYSTEM` or `Administrators`. A file with no access list (each user has full access) fails. This is the rule that Win32-OpenSSH uses for a private key, except that the owner must be the current user. |
+| G-6 | darzi never follows a link at a name that it reads or writes: a run file, the run folder, a key, an approval record, a signature, a lock file, the `NO_LINKS` names of `commit-run` and of the form commands, `requirements.json`, the sub-folder and the files of `[handover] copy_to`, and the git dir of a repo that the git reader reads. It never writes through a link. | `os.lstat`, `is_symlink()`, and `os.open(..., O_NOFOLLOW)` with a test of the opened file. | Each reparse point is a link: a symbolic link, a junction, and each other reparse tag. The test is the attribute `FILE_ATTRIBUTE_REPARSE_POINT` from `os.lstat()`. `Path.is_symlink()` is false for a junction, so each `is_symlink()` test of the code becomes this test. To open without a follow, darzi opens with `CreateFileW` and `FILE_FLAG_OPEN_REPARSE_POINT`, tests the attributes of the opened handle (`GetFileInformationByHandleEx`), refuses a reparse point, and only then reads the handle. So no link can come between the test and the read. A junction needs no administrator rights, so this test is necessary, not optional. |
+| G-7 | Two commands never change or read one run at the same time (`finalize`, `fill-plan`, `fit`, `submitted`, `commit-run`). Two renders never use one data folder at the same time. One approval server runs for each data root. | `fcntl.flock(LOCK_EX \| LOCK_NB)` on a lock file in the system temporary folder, opened with `O_NOFOLLOW \| O_NONBLOCK`. The name of the lock file holds a hash of the resolved path of the run folder, the data folder or the data root. | `msvcrt.locking(LK_NBLCK)` on one byte at offset 4096 of the same lock file, opened as G-6 says. A Windows lock also stops each read of the locked bytes, so the lock is after the largest info line of the approval server (4096 bytes), and a read of that line is not blocked. `resolve()` gives the final path that the system records: links and junctions resolved, short (8.3) names expanded, and the letter case of the file system. So two spellings of one folder give one lock file. Windows releases the lock when the handle closes or the process stops. |
+| G-8 | A signed or hashed file has the same bytes on each system, and the same input gives the same output. | Text files are written with `\n` line ends. | darzi writes each text file with `\n` line ends (`newline="\n"`), also on Windows. Each hash of section 7 stays as it is (port rule): `content_hash()` and `selection_hash()` hash the parsed content, and darzi reads each text with `\r\n` and `\r` changed to `\n`. So a copy with Windows line ends gives the same hash. The bytes of `approval.json` are signed as they are; a copy with changed line ends is not approved (fail closed). A `ref` of the evidence index and each relative path in output use `/`, and the readers sort names by code point, not in the order of Windows. |
+| G-9 | A check of `doctor` cannot stop on a prompt. This applies to each program that `doctor` runs (`ssh`, `ssh-add`, `ssh-keygen`, `tailscale`, the Resume Matcher CLI). | stdin is the null device, and `start_new_session=True` takes away the controlling terminal. | stdin is the null device, and the program starts with no console (`CREATE_NO_WINDOW`). `start_new_session` has no effect on Windows. |
+| G-10 | A path in `facts.toml` that must be relative to the data root (`allowed_signers`) cannot point outside it. | No absolute path, no `..`, no `~`; the real path must be inside the data root. | The same rules. Also refused: a path with a drive (`C:...`), a path that starts with `\` or `/`, a network path (`\\server\...`) and a device path (`\\?\...`, `\\.\...`), as G-21 says. The real-path test (G-23) stays as the last test. |
+| G-11 | A file that darzi replaces is the old file or the complete new file, never a part of it. | A temporary file and `os.replace()`. Two `os.rename()` calls swap the `out/` folders. The `copy_to` copies and `evidence-decisions.yaml` use a temporary file and a rename too. | The same calls. Windows refuses a rename when another program holds the file open, or a file in the folder (for example a PDF viewer that shows a file of `out/`, or a virus scanner). Then the command fails with exit code 1 and the old state stays. darzi does not wait and try again. |
+| G-12 | The passkey pages listen on `127.0.0.1:<port>` only (the approval server and `facts passkey enroll`), and no other process can take the port while darzi listens on it. | `http.server.HTTPServer` binds `127.0.0.1` with `SO_REUSEADDR`. A second listener on the same address and port fails. `doctor` binds with the same option to test the port. | Bind `127.0.0.1` with `SO_EXCLUSIVEADDRUSE` and never with `SO_REUSEADDR`: on Windows, `SO_REUSEADDR` lets a second socket bind the same address and port and take the connections. `doctor` tests the port with the same option as the server (15.7, O-7). darzi does not change the firewall. A bind to `127.0.0.1` needs no firewall rule. |
+| G-13 | Only a process of the current user can reach the control channel of the approval server, and `facts approve --request` sends the target paths only to the server that holds the lock of the data root. | A Unix socket `control` in a new folder (mode 0700) of the system temporary folder. The lock file holds its path. The client refuses a path of another form, and a folder or a socket that does not belong to the current user (`st_uid`), or a folder that others can use. | Python has no Unix socket on Windows. The channel is a named pipe `\\.\pipe\darzi-approve-<32 random hex digits>`. The server makes it with `FILE_FLAG_FIRST_PIPE_INSTANCE` (it fails when the name exists, so no other process can own the name first), with `PIPE_REJECT_REMOTE_CLIENTS`, and with an access list that gives access only to the SID of the current user (the default access list of a pipe also gives read access to `Everyone`). The lock file holds the pipe name. The client refuses a name of another form. After it connects, it refuses the pipe when the process of the server (`GetNamedPipeServerProcessId`) is not the process in the lock file. The messages (one JSON line each way) do not change. |
+| G-14 | The lock file of the approval server is a regular file of the current user with one hard link. The server stops when its lock file is gone or replaced. | The lock file is opened with `O_NOFOLLOW \| O_NONBLOCK`. `st_uid` must be the current user and `st_nlink` must be 1. The server compares `(st_dev, st_ino)` of the path with the open file. | The lock file is opened as G-6 says. Its owner must be the SID of the current user: on Windows `st_uid` is always 0, so darzi reads the owner from the security descriptor. `st_nlink` and `(st_dev, st_ino)` (volume serial number and file id) work on Windows, and the same tests apply. darzi opens the lock file with no delete sharing, so no process can remove or rename it while the server runs. The test stays. |
+| G-15 | The approval server runs in the background with no terminal, no console and no standard input or output, and it tells its start only through its own pipe. The client waits at most `START_WAIT` seconds. | `sys.executable -I -m darzi.runs.approve_server` with `start_new_session=True`, stdin, stdout and stderr on `/dev/null`, the folder `/`, and the write end of the ready pipe in `pass_fds`. The process forks one more time, so it has no parent that waits for it. The client waits with `select()`. `SIGTERM` stops the server; `SIGHUP` is ignored. | Windows has no `fork`, no `pass_fds` and no `select()` on a pipe. darzi starts `sys.executable -I -m darzi.runs.approve_server` one time, with `DETACHED_PROCESS`, `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`, standard handles on `NUL`, and the root folder of the system drive (from the known folder) as its folder. The child gets only the write handle of the ready pipe (the handle list of `STARTUPINFO`, with `close_fds`). The client reads the ready line in a thread, with the same time limit. With no console, the server gets no Ctrl+C and no close event. The owner stops it with `taskkill /PID <pid>` or Task Manager. Windows then ends the process at once; the system releases the lock and closes the pipe. |
+| G-16 | darzi never opens a browser, a link or a page. It prints the link; the owner opens it on the phone. | No call to `webbrowser`, `open` or `xdg-open`. | No call to `webbrowser`, `os.startfile` or `start`. |
+| G-17 | `facts commit-run` commits only the files of the run, never a file named `answers.yaml`, and no `GIT_*` variable changes the repo or the index that gets the commit. | `/usr/bin/git` with a list of arguments, no shell, stdin on the null device. The environment of git is a copy of the environment with each `GIT_*` variable removed. A path whose last part is exactly `answers.yaml` is refused. The top-folder test compares resolved paths. The hooks of the data root repo run as for each commit. | Git for Windows at the path of 15.1, with the same arguments. Windows ignores letter case in the name of an environment variable (Python gives each name in upper case), so the filter removes each `GIT_*` variable in each letter case. The name test ignores letter case, and also trailing dots and spaces and a `::$DATA` suffix: Windows opens `Answers.yaml`, `answers.yaml.` and `answers.yaml::$DATA` as `answers.yaml`. The top-folder test compares the final paths of G-23. Git for Windows runs the hooks of the data root repo with its own shell, as for each commit. |
+| G-18 | The git reader of section 16 never runs a command of a repo, never reads a setting of the caller, never runs a hook and never makes a network call. | `/usr/bin/git` with only the safe environment (no variable of the caller): `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_LAZY_FETCH`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS`, `GIT_ASKPASS` and `SSH_ASKPASS` set to `/bin/false`. The `-c` settings of `read_git.py` (no protocol, `core.hooksPath=/dev/null`, `core.sshCommand=false`, no fsmonitor). The folder of git is `/`. The checks of the git dir use `is_symlink()`. | Git for Windows at the path of 15.1, with the same `-c` settings and the same safe environment, with a value that Git for Windows reads as "no file" or "no program" where the macOS and Linux value is `/dev/null` or `/bin/false` (15.7, O-1). If Git for Windows needs a value of the system to start, darzi takes it from the known folder, never from the environment of the caller. The folder of git is the root folder of the system drive. The checks of the git dir use the link test of G-6, so a junction in a git dir is refused. |
+| G-19 | The mail reader and the file reader follow no link, read only regular files, never wait for a pipe, and read only under the source folder. | `os.fwalk` and `os.open(..., dir_fd=...)`: each folder is opened relative to the one before it, with `O_NOFOLLOW`. A file is opened with `O_NOFOLLOW \| O_NONBLOCK` and must be `S_ISREG` on the open file. | Windows has no `os.fwalk` and no `dir_fd`. The reader walks with `os.scandir`. A folder or a file that is a reparse point is a link (G-6). Before the open, the reader refuses a name that Windows gives to a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, also with an extension or with a superscript digit) and a name with `:` (a stream). It opens each file as G-6 says. After the open, the handle must be a disk file (`GetFileType`), not a folder, and its final path (`GetFinalPathNameByHandleW`) must be inside the resolved source folder. This last test does the work of the open relative to a folder: a folder that changes to a junction after the walk read it is found. A file system of Windows has no named pipe and no device file; a pipe or a device is only at a path of G-21, which is refused. |
+| G-20 | The evidence index file is never inside a git repo. | The path is resolved (links followed), and no folder at or above its folder holds `.git` (a folder, or the `.git` file of a worktree). | The same test on the final path of G-23. The test of `.git` ignores letter case, because NTFS does. `~` follows G-4. The default path on Windows is open (15.7, O-2). |
+| G-21 | No path that darzi opens, tests or resolves makes a network connection (section 6). | A path names only a file system that is mounted. darzi mounts nothing. A network volume that the owner mounted is the owner's choice, as on Windows a mapped drive letter is. | Windows connects to a server for a UNC path (`\\server\share\...`, `//server/share/...`), and it can send the credentials of the owner to it. darzi refuses, before each open, test or `resolve()`, a UNC path, a `\\?\UNC\` path and each device path (`\\.\...`, `\\?\...`). This applies to each path from `facts.toml`, from the command line, from a `.git`, `commondir` or `alternates` file that the git reader reads, and from a `[p:]` tag of a record page. |
+| G-22 | A temporary folder that darzi makes (the verify copy of section 7, `facts render --draft`, `fill-plan`) is private to the current user. | `tempfile.mkdtemp()` and `TemporaryDirectory()` make the folder with mode 0700. The residual risk of the verify copy (issue #58: a process of the same user can replace the copy) stays. | Python 3.12.4 and later give the folder of `mkdtemp()` an access list for the current user only (CVE-2024-4030). darzi refuses to run on Windows with an older Python. The residual risk of issue #58 is the same. |
+| G-23 | A test that one path is in another path, or is not, uses real paths: the run folder is a direct part of `applications/`, `allowed_signers` is in the data root, `data_dir` is not in the Resume Matcher folder, `copy_to` and the data root are apart, and each path of the git reader is in the source folder. | `resolve()`, then `is_relative_to()` or `==`. | `resolve()` gives the final path that the system records: links and junctions resolved, short (8.3) names expanded, and the letter case of the file system. darzi then compares the paths with letter case ignored. G-21 applies before `resolve()`. |
+
+### 15.3 Where Windows is weaker
+
+- **The agent keeps keys.** The ssh-agent service of Windows stores each key
+  that `ssh-add` gives it, and keeps it after a restart, until `ssh-add -d`.
+  On macOS and Linux, an agent forgets its keys when it stops. On each system,
+  a process of the owner's user can sign with a key that is in an agent
+  without darzi. G-1 only makes sure that `facts approve` itself never does
+  this. So the guard is the same, but on Windows a loaded key stays loaded for
+  a longer time. `doctor` gives FAIL when the approval key is in the agent, as
+  it does now. The README tells the owner not to give the approval key to the
+  agent, and to keep the ssh-agent service stopped if the owner does not need
+  it.
+- **Keystrokes.** On Windows, each program of the same user on the same
+  desktop can record keystrokes (a low-level keyboard hook) with no
+  administrator rights. Such a program can record the passphrase and later
+  open the key file. macOS asks the user for a permission (Input Monitoring)
+  before a program can do this. Linux with Wayland does not permit it; Linux
+  with X11 permits it. darzi cannot stop this. An option for the owner on each
+  system: a security key (`ed25519-sk`), which needs a touch for each
+  signature, so a recorded passphrase is not enough. OpenSSH supports this key
+  type; `doctor` already reads it. The passkey path (section 7) needs a
+  passkey with user verification on the phone, so a recorded passphrase does
+  not help there either.
+- **A pseudo console.** A Windows pseudo console (ConPTY) passes the terminal
+  test of G-3, as a pseudo-terminal passes it on macOS and Linux. This is the
+  same weakness, not a new one. G-1 and the passkey are the guards.
+- **The pipe name of G-1 is fixed.** Each process can make a named pipe with a
+  free name. A process that makes `\\.\pipe\darzi-no-agent` first and passes
+  each request to the real agent makes `facts approve` sign with no
+  passphrase. This needs the key in the agent, and then that process can sign
+  without darzi too (the first point). So the fixed name gives no new path to
+  a signature. Option, if the owner wants to close it: darzi makes the pipe
+  itself with one instance, for the time of the sign call, and closes each
+  connection at once. Then no other process can serve that name. The plan
+  (phase 2) shows the cost.
+- **Administrators and SYSTEM.** G-5 and G-13 permit access for `SYSTEM` and
+  `Administrators`. On macOS and Linux, root can read each file and use each
+  socket too. This is the same level, written down here because the rule
+  names them.
+- **The approval server can stop with its session.** A terminal, a remote
+  session or an agent product can put its processes in a Windows job that
+  stops each process of the job when the session ends. Then the approval
+  server stops too, and an open link stops working. This fails closed: no
+  signature is made, and the owner asks for a new link. On macOS and Linux,
+  `start_new_session` and the second fork keep the server running (15.7,
+  O-6).
+- **Cloud folders.** OneDrive (Files On-Demand) marks its files with a reparse
+  tag. G-6 and G-19 refuse each reparse point, so a data root, a `copy_to`
+  folder or an evidence source in such a folder fails closed. A read of a file
+  that is only in the cloud would also start a download, which is a network
+  call (15.7, O-5).
+
+### 15.4 Points the build must prove on Windows
+
+Each point is a test in the `windows-latest` CI job (section 10) or, where CI
+cannot do it, a manual test that the owner runs and records in the issue. The
+owner has no Windows machine now. Each manual test is marked "manual, open
+until the owner has a Windows machine". A CI test stays a CI test.
+
+- G-1 (manual, open until the owner has a Windows machine): with the test key
+  loaded in the ssh-agent service, `facts approve` still asks for the
+  passphrase and does not sign without it. If Win32-OpenSSH does not accept
+  the pipe name, the fallback is the option of 15.3 (darzi makes the pipe).
+  Signing inside darzi with a Python library is not the fallback: the private
+  key and the passphrase would then be in the memory of the darzi process,
+  and section 7 names OpenSSH as the signature tool.
+- G-2 (CI): with a `ssh-keygen.exe`, `git.exe` and `uv.exe` in the current
+  folder and first on `PATH`, darzi starts the program of 15.1, and refuses a
+  `uv.exe` in the current folder or the data root.
+- G-3 (manual, open until the owner has a Windows machine): `facts approve` and
+  `facts passkey enroll` work in Windows Terminal, PowerShell and Command
+  Prompt, and refuse in the mintty window of Git Bash. (CI): both refuse with
+  stdin on `NUL` and on a pipe.
+- G-4 (CI): a changed `USERPROFILE`, `HOMEDRIVE` or `HOMEPATH` does not change
+  the result for `[approval] key`, `[handover] copy_to` and `[evidence]
+  index`.
+- G-5 (CI): a key file with an access entry for another user or for a group
+  is refused, and so is a key file with no access list.
+- G-6 (CI): a junction or a symbolic link in place of the key, the approval
+  record, the signature, the run folder, a lock file, `requirements.json`,
+  each `NO_LINKS` name and a file or the sub-folder of `copy_to` is refused.
+- G-7 (CI): a second process cannot take a held run lock, render lock or
+  approval-server lock; a reader of the info line of the approval-server lock
+  is not blocked; a run folder named with other letter case or with a short
+  (8.3) name gives the same lock file.
+- G-8 (CI): with `core.autocrlf=true`, each hash of the synthetic data root is
+  the same as on Linux. Two builds of the same Word content on Windows have the
+  same SHA-256 as on Linux. The evidence index of the synthetic sources has the
+  same `ref` values as on Linux.
+- G-9 (CI): a program that waits for input ends with its time limit and does
+  not open a console.
+- G-12 (CI): while darzi listens, a second bind to `127.0.0.1:<port>` with
+  `SO_REUSEADDR` fails; `doctor` reports the port of a running server as used
+  by darzi. (Manual, open until the owner has a Windows machine): the phone
+  opens the enroll page and the approve page through Tailscale Serve.
+- G-13 (CI): a second pipe with the same name cannot be made; the access list
+  of the pipe names only the current user; the client refuses a pipe name of
+  another form and a pipe whose server process is not the process in the lock
+  file.
+- G-14 (CI): a lock file of another owner, or with a second hard link, is
+  refused; no other process can remove or rename the lock file while the
+  server runs.
+- G-15 (CI): `facts approve --request` starts the server, gets the ready
+  line, and returns; the server has no console; `taskkill` stops it, and the
+  next request starts a new server. (Manual, open until the owner has a
+  Windows machine): the server keeps running after the terminal window that
+  started it closes, or fails closed as 15.3 says.
+- G-16 (CI): a test counts no call to `webbrowser`, `os.startfile` or `start`
+  in `src/`.
+- G-17 (CI): in a temporary repo with Git for Windows, `commit-run` commits
+  only the run; `GIT_DIR` and `git_dir` in the environment do not change the
+  repo; `Answers.yaml`, `answers.yaml.` and `ANSWERS.YAML` in the run folder
+  are refused.
+- G-18 (CI): a repo with a hook, an `ext::` remote, a promisor remote and an
+  include is read, or refused, with no hook run and no network call, as on
+  Linux; a junction in the git dir is refused.
+- G-19 (CI): a junction, a symbolic link, a device name (`NUL.txt`, `COM1`)
+  and a name with a stream in a source folder are each one error entry, and
+  no item; a folder that a test changes to a junction during the walk is
+  found.
+- G-20 (CI): an index path inside a repo whose folder is `.GIT` is refused,
+  also through a junction.
+- G-21 (CI): a UNC path and a device path in `facts.toml`, on the command
+  line, in a `.git` file, in an `alternates` file and in a `[p:]` tag are
+  refused before any open (a test replaces the open and counts no call).
+- G-22 (CI): the access list of each temporary folder of darzi names only the
+  current user; darzi refuses Python older than 3.12.4.
+- G-23 (CI): a short (8.3) name, other letter case and a junction cannot put
+  `data_dir` inside the Resume Matcher folder or `copy_to` inside the data
+  root.
+- 15.1 (CI): `doctor` finds `ssh-keygen`, `git` and LibreOffice (the job
+  installs LibreOffice), and gives FAIL for an `ssh-keygen` that has no `-Y`.
+  The test of `-Y` reads the version from `ssh -V` of the same folder and
+  needs 8.1 or later, so `doctor` still makes no argument list that holds
+  `-Y`. (Manual, open until the owner has a Windows machine): `doctor` finds
+  Tailscale and reads its serve status.
+- Section 7, passkey path (manual, open until the owner has a Windows
+  machine): enroll, `--test` and one approval from the phone write the same
+  record and `.sig` as on macOS, and `verify_approval()` accepts them on
+  Windows and on macOS.
+
+### 15.5 Line ends in git
+
+- The build adds a `.gitattributes` file to this repo: the files under
+  `tests/data/` and each fixture file that a test hashes or signs are `-text`
+  (git never changes their line ends). Each other text file is `eol=lf`.
+- The data root is the owner's private repo, and darzi does not change it.
+  The README tells the owner to add the same `.gitattributes` lines for
+  `applications/`, `selections/` and `allowed_signers`.
+
+### 15.6 Not in scope
+
+- `scripts/pre-push` is a shell script. Git for Windows runs it with its own
+  shell. A change for Windows is a separate owner-gate item.
+- The Resume Matcher sidecar and its start script are not part of darzi. The
+  README says which Resume Matcher steps the owner must confirm on Windows.
+- A path longer than 260 characters needs the Windows long-path setting. darzi
+  does not change system settings; `doctor` reports a run path that is too
+  long.
+- Apple Mail is not on Windows. On Windows, the mail reader reads a copy of an
+  Apple Mail folder, with the guards of G-19.
+
+### 15.7 Open points
+
+The owner decides each point before the build of its guard. The build does
+not guess.
+
+- O-1. Git for Windows: which values mean "no file" and "no program" for
+  `GIT_CONFIG_GLOBAL`, `core.hooksPath`, `GIT_ASKPASS`, `SSH_ASKPASS` and
+  `core.sshCommand` (G-18); whether `GIT_CONFIG_NOSYSTEM` also skips the
+  config file of Git for Windows in the program-data folder; and which system
+  values, if any, Git for Windows needs in an environment that has no
+  variable of the caller.
+- O-2. The default path of the evidence index on Windows: the same
+  `~/.local/share/darzi/evidence.db` under the home folder of G-4, or the
+  local application-data known folder.
+- O-3. On macOS and Linux, `~` in `[evidence] index` and
+  `[[evidence.source]] path` uses `Path.expanduser()`, which reads `HOME`.
+  This is not the rule of G-4. A change on macOS and Linux is a change in
+  behavior and needs a line in this spec first (port rule).
+- O-4. Letter case on macOS. The default macOS file system also ignores
+  letter case, but `resolve()` on macOS does not give the stored letter case.
+  So two spellings of one run folder can give two lock files (G-7), and
+  `Answers.yaml` passes the name test of `commit-run` (G-17). Does macOS get
+  the Windows rules? That is a change in behavior and needs a line in this
+  spec first.
+- O-5. Cloud folders (15.3): does the owner want a data root, a `copy_to`
+  folder or an evidence source in a OneDrive folder? If yes: which cloud
+  reparse tags count as a regular file, and how darzi refuses a read that
+  would start a download.
+- O-6. The approval server and Windows jobs (15.3): ask Windows to start the
+  server out of the job (`CREATE_BREAKAWAY_FROM_JOB`, which a job can
+  forbid), or accept that the server stops with its session.
+- O-7. The port test of `doctor` (G-12): on macOS and Linux, `port_is_free()`
+  depends on how `SO_REUSEADDR` treats a connection in TIME_WAIT. How a bind
+  with `SO_EXCLUSIVEADDRUSE` treats one on Windows must be tested, so that
+  `doctor` gives the same answer as the bind of the server.
+- O-8. Short (8.3) names in the name test of `commit-run` (G-17): can git
+  show a path in the run folder in its short form, for example
+  `ANSWER~1.YAM`? If yes, the test must also refuse it.
+- O-9. How darzi makes the Win32 calls of this section (`CreateFileW`,
+  `GetConsoleMode`, `SHGetKnownFolderPath`, the security calls, the named
+  pipe calls): `ctypes` of the standard library is the proposal, because a
+  new dependency needs the owner's approval (C-4). The private module
+  `_winapi` of Python is not used.
 
 ## 16. Evidence index
 
