@@ -196,8 +196,9 @@ The agent reads the full steps with `facts workflow apply`.
 
 ## Commands
 
-Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
-1 = errors found, 2 = invalid input.
+Each command accepts `--repo PATH`. Each command also accepts `--json`, except
+the `facts evidence` commands: of these, only `facts evidence search` has
+`--json`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid input.
 
 | Command | What it does |
 |---|---|
@@ -220,6 +221,25 @@ Each command accepts `--repo PATH` and `--json`. Exit codes: 0 = no errors,
 | `facts commit-run` | Commits one run folder, and only that folder, with git |
 | `facts doctor` | Checks the set-up |
 | `facts workflow` | Prints the steps for the agent (`facts workflow apply`) |
+| `facts evidence` | Builds, searches and uses the evidence index (see below) |
+
+## Evidence index
+
+The evidence index is a local, private search index of your own work archives
+(mail, files, git history). Set the sources and the hold rules in `[evidence]`
+of `facts.toml`. The index file must be outside every git repo.
+
+- `facts evidence index SOURCE_ID` reads one source and replaces its rows.
+- `facts evidence held` lists the items that a hold rule keeps back, with the
+  ref of each example for `decide --ref`.
+- `facts evidence decide SOURCE_ID RULE read|metadata|drop` records your decision.
+  The tool never decides. The next `index` follows your decisions.
+- `facts evidence search QUERY` searches the index (read only).
+- `facts evidence check PAGE.md` checks that each sentence of a record page has
+  a tag: `[e:<source>:<ref>]`, `[p:<path>]` or `[oN]`.
+
+Optional, read only and local: `uvx datasette -i <index>` shows the index with
+a search box.
 
 ## What your approval protects, and what it does not
 

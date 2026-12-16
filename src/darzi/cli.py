@@ -21,6 +21,7 @@ from typing import Any
 from darzi import __version__
 from darzi.config import Approval, load_config
 from darzi.doctor import FAIL, WARN, Tools, has_failure, run_doctor
+from darzi.evidence import cli as evidence_cli
 from darzi.facts.check import (
     BASE,
     BASE_MAP,
@@ -267,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
         "workflow", parents=[common], help="print an agent workflow, for example apply"
     )
     workflow_cmd.add_argument("name", help=f"one of: {', '.join(WORKFLOWS)}")
+    evidence_cli.add_commands(
+        sub.add_parser("evidence", help="build, search and use the evidence index")
+    )
     return parser
 
 
@@ -321,6 +325,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _doctor(args.repo, args.offline, args.json)
     if command == "workflow":
         return _workflow(args.name, args.json)
+    if command == "evidence":
+        return evidence_cli.run(args)
     # argparse stops an unknown command before this line.
     print(f"facts {command}: unknown command. Run facts --help.", file=sys.stderr)
     return 2
