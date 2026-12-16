@@ -78,15 +78,20 @@ _UTF8 = "--encoding=UTF-8"
 # A commit that names another encoding in its header: git converts all of the
 # commit from that encoding before it fills in the format, and the result can
 # be wrong text, or no author and no date. For such a commit the reader reads
-# the commit object itself (`git cat-file commit`) and reads its bytes as
-# UTF-8.
+# the author and the date from the commit object itself (`git cat-file
+# commit`). The rules cannot check its text, whatever its bytes are (UTF-16
+# text can also be UTF-8 with a NUL after each letter), so it is unreadable.
 _UTF8_NAMES = frozenset(("", "utf-8", "utf8"))
 _AUTHOR = re.compile(r"author (.*) <(.*)> (\d+) ([+-])(\d\d)(\d\d)")
 _ESCAPED = re.compile("[\udc80-\udcff]")
+# A control character (Unicode Cc) other than tab, newline and carriage
+# return: normalize() makes it a space, which can split a word. NUL too.
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _HASH = re.compile("[0-9a-f]{40}|[0-9a-f]{64}")
 _UNDECODED_NOTE = (
-    "commit does not decode as UTF-8, so the hold rules cannot check it; "
-    "decide to release"
+    "commit is not plain UTF-8 text (it names another encoding, or has a "
+    "byte that is not UTF-8 or a control character), so the hold rules "
+    "cannot check it; decide to release"
 )
 
 
@@ -94,8 +99,10 @@ _UNDECODED_NOTE = (
 class _Commit:
     """One commit as `git log` gives it.
 
-    `undecoded` is True when bytes of the commit are not UTF-8; then each
-    such byte in the fields is U+FFFD.
+    `undecoded` is True when the commit names an encoding other than UTF-8,
+    or when its fields have a byte that is not UTF-8 (then that byte is
+    U+FFFD) or a control character other than tab, newline and carriage
+    return.
     """
 
     hash: str
@@ -403,9 +410,63 @@ def _log(gitdir: Path, repo: Path) -> str:
     return _run_git(gitdir, repo, "git log", args)
 
 
-def _object(gitdir: Path, repo: Path, sha: str) -> str:
-    """Return the commit object `sha` as it is, or raise _GitFailed."""
-    return _run_git(gitdir, repo, "git cat-file", ["cat-file", "commit", sha])
+def _objects(gitdir: Path, repo: Path, hashes: Sequence[str]) -> dict[str, str]:
+    """Return the commit object of each hash in `hashes`, as it is.
+
+    One `git cat-file --batch` reads them all. The bytes are read as UTF-8; a
+    byte that is not UTF-8 is a surrogate escape. Raise _GitFailed when git
+    fails, and _BadOutput when the output does not give each object whole.
+    """
+    if not hashes:
+        return {}
+    safe = [arg for pair in _SAFE_CONFIG for arg in ("-c", pair)]
+    args = [GIT, f"--git-dir={gitdir}", f"--work-tree={repo}", *safe]
+    try:
+        done = subprocess.run(
+            [*args, "cat-file", "--batch"],
+            check=False,
+            capture_output=True,
+            input="".join(f"{h}\n" for h in hashes).encode("ascii"),
+            env=_git_env(),
+            cwd="/",
+            timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _GitFailed(f"{GIT} cannot run: {exc}") from exc
+    if done.returncode != 0:
+        why = _clean(done.stderr.decode("utf-8", "surrogateescape")).strip()
+        lines = why.splitlines()
+        raise _GitFailed(
+            f"git cat-file failed: {lines[-1] if lines else done.returncode}"
+        )
+    return _batch(done.stdout, hashes)
+
+
+def _batch(out: bytes, hashes: Sequence[str]) -> dict[str, str]:
+    """Return the objects in the `git cat-file --batch` output `out`.
+
+    Each object is a line `<hash> commit <size>`, then `size` bytes, then a
+    newline. Raise _BadOutput when an object is missing or not whole.
+    """
+    objects: dict[str, str] = {}
+    pos = 0
+    for sha in hashes:
+        end = out.find(b"\n", pos)
+        head = out[pos:end].split(b" ") if end >= 0 else []
+        if (
+            len(head) != 3
+            or head[0] != sha.encode("ascii")
+            or head[1] != b"commit"
+            or not head[2].isdigit()
+        ):
+            raise _BadOutput("a commit object is missing")
+        start = end + 1
+        stop = start + int(head[2])
+        if out[stop : stop + 1] != b"\n":
+            raise _BadOutput("a commit object is not whole")
+        objects[sha] = out[start:stop].decode("utf-8", "surrogateescape")
+        pos = stop + 1
+    return objects
 
 
 def _clean(text: str) -> str:
@@ -451,39 +512,57 @@ def _from_object(text: str) -> tuple[str, str, str, str]:
     else:
         raise _BadOutput("a commit object has no author line")
     name, email, seconds, sign, hours, minutes = found.groups()
+    if int(hours) >= 24 or int(minutes) >= 60:
+        raise _BadOutput("a commit object has no valid time zone")
     offset = timedelta(hours=int(hours), minutes=int(minutes))
-    zone = timezone(-offset if sign == "-" else offset)
     try:
+        zone = timezone(-offset if sign == "-" else offset)
         when = datetime.fromtimestamp(int(seconds), tz=zone)
     except (OverflowError, OSError, ValueError) as exc:
         raise _BadOutput("a commit object has no date") from exc
     return name, email, when.isoformat(), message
 
 
-def _commits(out: str, read_object: Callable[[str], str]) -> list[_Commit]:
+def _commits(
+    out: str, read_objects: Callable[[Sequence[str]], dict[str, str]]
+) -> list[_Commit]:
     """Return the commits in the output `out` of `_log`, in git's order.
 
-    `read_object(hash)` returns the commit object of a commit that names an
-    encoding other than UTF-8: its author, date and message come from the
-    object. Raise _BadOutput when a record is not a whole commit record: its
-    hash is not a full lowercase hash (40 or 64 hex digits), or its date is
-    not an ISO 8601 date.
+    `read_objects(hashes)` returns the commit object of each hash. `%B` stops
+    at a NUL, so the reader checks the message of the object: a NUL or
+    another control character in it makes the commit unreadable. A commit
+    that names an encoding other than UTF-8 is unreadable too; its author
+    and date come from the object. Raise _BadOutput when a record is not a
+    whole commit record: its hash is not a full lowercase hash (40 or 64 hex
+    digits), or its date is not an ISO 8601 date.
     """
-    commits: list[_Commit] = []
+    parsed: list[list[str]] = []
     for record in _records(out):
         fields = record.split(_FS, _FIELDS)
-        sha = fields[0]
-        if _HASH.fullmatch(sha) is None:
+        if _HASH.fullmatch(fields[0]) is None:
             raise _BadOutput("a record has no full commit hash")
-        files = fields[_FIELDS]
-        if fields[1].strip().lower() in _UTF8_NAMES:
-            author, email, date, message = fields[2:_FIELDS]
+        other = fields[1].strip().lower() not in _UTF8_NAMES
+        if not other and _date(fields[4]) is None:
+            raise _BadOutput("a record has no date")
+        parsed.append(fields)
+    objects = read_objects([fields[0] for fields in parsed])
+    commits: list[_Commit] = []
+    for fields in parsed:
+        sha, files = fields[0], fields[_FIELDS]
+        other = fields[1].strip().lower() not in _UTF8_NAMES
+        raw = objects.get(sha)
+        if raw is None:
+            raise _BadOutput("a commit object is missing")
+        if other:
+            author, email, date, message = _from_object(raw)
         else:
-            author, email, date, message = _from_object(read_object(sha))
+            author, email, date, message = fields[2:_FIELDS]
         if _date(date) is None:
             raise _BadOutput("a record has no date")
-        undecoded = any(
-            _ESCAPED.search(f) is not None for f in (author, email, message, files)
+        raw_message = raw.partition("\n\n")[2]
+        undecoded = other or any(
+            _ESCAPED.search(f) is not None or _CONTROL.search(f) is not None
+            for f in (author, email, message, files, raw_message)
         )
         commits.append(
             _Commit(
@@ -591,9 +670,10 @@ def read_git(
     `_git_dir`), a `git log` that fails, and output that is not a whole
     commit record (a record with no full commit hash or no date) are each one
     error entry, and the name of the repo goes in `skipped`, so its old rows
-    stay. The output is read as UTF-8, whatever the repo config says; a
-    commit whose bytes are not UTF-8 and that no rule matches is held with
-    the rule `unreadable-text`. The text of an item goes into the item only
+    stay. The output is read as UTF-8, whatever the repo config says. A
+    commit that names another encoding, has bytes that are not UTF-8, or has
+    a control character in its message or fields, and that no rule matches,
+    is held with the rule `unreadable-text`. The text of an item goes into the item only
     through the owner's decisions (`apply`).
     """
     where = str(src.path)
@@ -634,7 +714,7 @@ def read_git(
         repo = src.path / name
         try:
             gitdir = _git_dir(root, repo)
-            commits = _commits(_log(gitdir, repo), partial(_object, gitdir, repo))
+            commits = _commits(_log(gitdir, repo), partial(_objects, gitdir, repo))
         except (_Refused, _GitFailed) as exc:
             result.errors.append(
                 (name, f"The repo {name}: {exc}. {_FIX_REPO} Its old rows stay.")

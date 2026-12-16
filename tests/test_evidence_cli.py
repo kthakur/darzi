@@ -381,14 +381,21 @@ def test_index_repo_with_another_log_encoding_holds_pay_commits(
     first = commit(repo, "a.txt", "Salary review\n\nThe new amount is 4242")
     second = commit(repo, "b.txt", "Add the widget")
     assert run(data, "index", "git-test") == 0
-    assert "indexed 1, held 1," in capsys.readouterr().out
+    # A commit that names utf-16 in its header is held, whatever its bytes.
+    other = key == "i18n.commitEncoding"
+    counts = "indexed 0, held 2," if other else "indexed 1, held 1,"
+    assert counts in capsys.readouterr().out
     assert run(data, "search", "4242", "--json") == 0
     assert found(capsys) == []
     assert run(data, "held") == 0
     out = capsys.readouterr().out
     assert f"acme@{first}" in out and "Salary review" in out
     assert run(data, "search", "widget", "--json") == 0
-    assert [r["ref"] for r in found(capsys)] == [f"acme@{second}"]
+    # A held row keeps its title, so the search finds it by the title.
+    rows = found(capsys)
+    assert [(r["ref"], r["status"]) for r in rows] == [
+        (f"acme@{second}", "held" if other else "indexed")
+    ]
 
 
 def test_held_shows_the_ref_of_each_example(
