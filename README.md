@@ -18,6 +18,10 @@ your browser. It stops before Submit. You submit. Away from your desktop, you
 can choose the hand-over path: darzi makes the same files after the same
 checks, with no signature, and you apply by hand ("The hand-over files").
 
+The evidence index is optional. It is a private search index of your own mail,
+git history and files, on this computer only. With it, the agent can write a
+record page of your work in which each sentence names its source.
+
 ## What you need
 
 - A Mac or a Linux computer.
@@ -142,7 +146,56 @@ root. Darzi keeps one scratch record there and overwrites it for each render.
 Do not use the data folder that holds your own Resume Matcher résumés: darzi
 refuses a data folder with a record that it did not make.
 
-### 6. Check the set-up
+### 6. The evidence index (optional)
+
+Add `[evidence]` to `facts.toml`. An example with synthetic values, one
+source of each kind:
+
+```toml
+[evidence]
+index = "~/.local/share/darzi/evidence.db"   # the default
+text_limit = 20000                           # the default: characters per item
+
+[[evidence.source]]
+id = "mail-work"
+kind = "mail"
+path = "~/mail"                   # Apple Mail: each .mbox is a folder of .emlx files
+include = ["Work.mbox/*"]
+owner_addresses = ["owner@example.com"]
+
+[[evidence.source]]
+id = "git-work"
+kind = "git"
+path = "~/code"                   # the folder that holds the repos
+include = ["work-*"]
+owner_addresses = ["owner@example.com"]
+
+[[evidence.source]]
+id = "files-work"
+kind = "files"
+path = "~/Documents"
+include = ["Projects*"]
+
+[[evidence.hold]]
+rule = "pay"
+words = ["salary", "payslip"]
+fields = ["subject", "body", "name"]
+
+[[evidence.hold]]
+rule = "credentials"
+words = ["password", "keychain"]
+fields = ["name", "folder"]
+never_open = true
+```
+
+`include` holds globs of the folders (for git, the repos) to read. `fields`
+can be `subject`, `body`, `folder`, `name` and `from`. A relative path is
+relative to the data root. An unknown key is invalid input.
+
+The index file must be outside every git repo, the data root too: darzi
+refuses an index inside one.
+
+### 7. Check the set-up
 
 ```sh
 facts doctor
@@ -227,13 +280,35 @@ the `facts evidence` commands: of these, only `facts evidence search` has
 
 The evidence index is a local, private search index of your own work archives
 (mail, files, git history). Set the sources and the hold rules in `[evidence]`
-of `facts.toml`. The index file must be outside every git repo.
+of `facts.toml` (set-up step 6). The index file must be outside every git repo.
+
+An item that matches a hold rule is "held". The index keeps its metadata only
+(for example the folder, the sender, the subject, or the file name, type and
+size) and no body. Search never shows a held item. A `never_open` rule is
+checked on the file name and the folder before the reader opens the file, so a
+matching file is never opened. Two built-in rules hold an item when no other
+rule matches: `text-too-long` (a file with more text than the hold rules can
+check) and `unreadable-text` (a file or a commit whose text does not decode
+cleanly). You can decide these rules too.
+
+The usual order of work:
+
+1. `facts evidence index SOURCE_ID` for each source.
+2. `facts evidence held` to see what the hold rules keep back.
+3. `facts evidence decide` for each held group or item.
+4. `facts evidence index SOURCE_ID` again. It follows your decisions.
+5. `facts evidence search QUERY` to find the sources for a page.
+6. The agent writes the record page, with a tag on each sentence.
+7. `facts evidence check PAGE.md`.
+
+The commands:
 
 - `facts evidence index SOURCE_ID` reads one source and replaces its rows.
 - `facts evidence held` lists the items that a hold rule keeps back, with the
   ref of each example for `decide --ref`.
-- `facts evidence decide SOURCE_ID RULE read|metadata|drop` records your decision.
-  The tool never decides. The next `index` follows your decisions.
+- `facts evidence decide SOURCE_ID RULE read|metadata|drop` records your decision
+  in `evidence-decisions.yaml`, for each item of the rule or, with `--ref REF`,
+  for one item. The tool never decides. The next `index` follows your decisions.
 - `facts evidence search QUERY` searches the index (read only).
 - `facts evidence check PAGE.md` checks that each sentence of a record page has
   a tag: `[e:<source>:<ref>]`, `[p:<path>]` or `[oN]`.
@@ -356,6 +431,27 @@ red. It checks that each quote is in the post and that each fact exists.
 - **Limit:** the rating never blocks a run. A red rating stops the agent
   only when a hard requirement is not met. Then you decide.
 
+### The evidence index
+
+- **Mail:** Apple Mail `.emlx` files only, in `.mbox` folders. A mail file
+  over 64 MiB is an error entry.
+- **Git:** the reader needs git 2.44 or later. It reads `git log --all`: the
+  message and the names of the changed files, not the file contents. It
+  refuses a repo with a partial clone, a promisor remote or an include in its
+  config.
+- **Files:** text comes from `.docx`, `.pdf`, `.pptx`, `.xlsx`, `.txt` and
+  `.md`. Other files are indexed by name, with no text. A `.txt` or `.md`
+  file must be UTF-8, or UTF-16 or UTF-32 with a byte-order mark.
+- **Size limits for files:** 64 MiB for each file, 5000 zip entries, 256 MiB
+  unzipped, and 2000 PDF pages. The reader stops a PDF after 50 empty pages
+  in a row. The hold rules check at most 16,000,000 characters of a file.
+- **Known limit:** no limit bounds the memory for a whole PDF. Only the pypdf
+  limits for each PDF stream apply.
+- **Text kept:** each item keeps at most `text_limit` characters of text.
+- **Search:** it matches words (SQLite FTS5). It does not search by meaning.
+- **Links:** under the source folder, a reader follows no link and reads only
+  regular files.
+
 ## Privacy
 
 - Your facts, run folders and answers stay in your data root on your computer.
@@ -363,6 +459,8 @@ red. It checks that each quote is in the post and that each fact exists.
   of `facts new-run --url`, the release lookup of `facts doctor`, and, with
   the passkey, its pages, which reach your phone through your own tailnet.
 - `facts doctor` also checks Resume Matcher on this computer only.
+- The evidence index stays on this computer. The readers make no network call
+  and use no LLM. A held item keeps no body in the index.
 - Test data in this repo is synthetic: "Test Person", addresses at
   `example.com`, and the phone number 555-0100.
 
@@ -374,6 +472,16 @@ Read `AGENTS.md` and `docs/SPEC.md` first. Before each pull request, run
 
 Two privacy gates protect this repo: a test in CI, and a pre-push scan that
 compares each change with the terms of the private data root.
+
+To check a text before you post it (an issue, a pull request or a comment),
+use the same scan in text mode. Set `DARZI_DATA_ROOT` to the data root first.
+
+```sh
+uv run python scripts/privacy_scan.py --text body.md
+uv run python scripts/privacy_scan.py --text - < body.md
+```
+
+A finding gives the line number only. Exit code 0 means no finding.
 
 ## License
 

@@ -1388,8 +1388,7 @@ Run from the data root. Section 6 lists them.
   lists the held items.
 - `facts evidence check PAGE.md`: the page check, below.
 
-`search` and `check` open the index read only. The README section on the
-evidence index keeps the README at 380 lines or fewer.
+`search` and `check` open the index read only.
 
 ### The page check
 
