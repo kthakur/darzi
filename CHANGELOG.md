@@ -1,7 +1,28 @@
 # Changes
 
-## Unreleased
+## 0.4.0 (16 December 2026)
 
+Evidence index (docs/SPEC.md section 16). darzi can index the owner's own
+mail, git history and files in a local SQLite file outside every repository,
+so that an agent can write private story pages with a source for each
+sentence. Hold rules and the owner's decisions control what the agent can
+read. No check rule, hash or record format of runs changes.
+
+- New command group `facts evidence` (#71, #86): `index`, `held`, `decide`,
+  `search` and `check`. Readers for Apple Mail, git and a file tree (text,
+  Office and PDF), with size limits; they refuse links and other non-regular
+  files. Settings are in the new `[evidence]` table of `facts.toml`.
+- An item that matches a hold rule is held with metadata only: no body. A
+  `never_open` rule is checked on the name and folder before a file is opened.
+  A text that is too long or cannot be decoded with confidence is held too,
+  until the owner decides. The owner decides each held group or item with
+  `facts evidence decide` (`read`, `metadata` or `drop`); the agent never
+  decides.
+- `facts evidence check PAGE` checks a story page: each sentence needs an
+  evidence tag, a path tag or an owner statement tag; a conclusion that the
+  evidence does not state also gets an `inferred` tag.
+- `scripts/privacy_scan.py` has a text mode (#85): `--text PATH` or `--text -`
+  scans a text before it is posted. A finding prints the line number only.
 - `master.yaml`: `exclude_from` accepts the new value `portfolio` on roles,
   projects and bullets (#56). Such an item stays in the public copy, so
   `facts export`, `facts fit` and the checks can still put it on a résumé.
