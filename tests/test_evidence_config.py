@@ -157,6 +157,7 @@ def test_an_invalid_before_is_an_error(tmp_path: Path, value: str) -> None:
     with pytest.raises(InputError, match="before") as info:
         load_evidence_config(write_facts_toml(tmp_path, text))
     assert "YYYY-MM-DD" in str(info.value)
+    assert str(info.value).endswith("Write a date such as 2020-01-01.")
 
 
 @pytest.mark.parametrize(

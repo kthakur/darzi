@@ -569,6 +569,31 @@ def test_before_skips_a_message_with_no_or_a_bad_date_as_undated(
     assert (res.skipped_by_date, res.undated) == (0, 2)
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Tue, 31 Dec 2019 10:00:00 +0000", "Mon, 15 Mar 2021 09:00:00 +0000"),
+        ("Mon, 15 Mar 2021 09:00:00 +0000", "Tue, 31 Dec 2019 10:00:00 +0000"),
+    ],
+)
+def test_before_counts_a_message_with_two_dates_as_undated(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    raw = message(msgid="<d1@example.com>", date=first, extra=f"Date: {second}")
+    put(tmp_path, INBOX, "1.emlx", emlx(raw))
+    res = read(tmp_path, before=CUT)
+    assert (res.items, res.errors) == ([], [])
+    assert (res.skipped_by_date, res.undated) == (0, 1)
+
+
+def test_before_counts_a_date_out_of_utc_range_as_undated(tmp_path: Path) -> None:
+    # The date parses, but in UTC it is in the year 10000.
+    put_dated(tmp_path, 1, "Fri, 31 Dec 9999 23:00:00 -0200")
+    res = read(tmp_path, before=CUT)
+    assert (res.items, res.errors) == ([], [])
+    assert (res.skipped_by_date, res.undated) == (0, 1)
+
+
 def test_before_never_opens_a_never_open_file_and_counts_it_undated(
     tmp_path: Path,
 ) -> None:

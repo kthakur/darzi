@@ -17,7 +17,9 @@ format of runs changes.
   skips each message whose UTC date is on or after `before`, and each message
   with no date ("undated"); no text and no row is stored. The cut applies to
   the old rows of a failed run too. `facts evidence index` prints the counts
-  `skipped by date` and `undated` for a source with `before`.
+  `skipped by date` and `undated` for a source with `before`. When such a
+  source fails, its line shows `cut by date N`: the old rows that the cut
+  removed.
 
 ## 0.4.0 (16 December 2026)
 

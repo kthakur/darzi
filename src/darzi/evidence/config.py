@@ -172,8 +172,7 @@ def _before(where: str, value: Any) -> date:
         except ValueError:
             pass
     raise InputError(
-        f"{where} before must be a date, YYYY-MM-DD, for example "
-        "before = 2020-01-01. Fix the before."
+        f"{where} before must be a date, YYYY-MM-DD. Write a date such as 2020-01-01."
     )
 
 

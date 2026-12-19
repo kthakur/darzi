@@ -368,6 +368,31 @@ def test_before_cuts_the_old_rows_of_a_failed_run(
     assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
 
 
+def test_before_cuts_an_old_row_whose_date_is_not_in_the_reader_form(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for n in (1, 2, 3):
+        add_mail(root, n, date="Tue, 10 Dec 2019 10:00:00 +0000")
+    assert run(root, "index", "mail-test") == 0
+    with sqlite3.connect(tmp_path / "store" / "evidence.db") as conn:
+        for ref, stored in (
+            ("m1@example.com", "2019-12-31garbage"),
+            ("m2@example.com", "2019-12-31T23:00:00-05:00"),
+        ):
+            conn.execute("UPDATE items SET date = ? WHERE ref = ?", (stored, ref))
+    conn.close()
+    mail_root(root).rename(tmp_path / "moved")
+    set_before(root, "2020-01-01")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    assert "cut by date 2, dropped 0." in capsys.readouterr().out
+    assert run(root, "search", "Install", "--json") == 0
+    rows = found(capsys)
+    assert [(r["ref"], r["date"]) for r in rows] == [
+        ("m3@example.com", "2019-12-10T10:00:00Z")
+    ]
+
+
 def test_without_before_the_failure_line_is_unchanged(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -397,7 +422,10 @@ def test_an_invalid_before_is_exit_2(
 ) -> None:
     set_before(root, "2020-01-01T10:00:00")
     assert run(root, "index", "mail-test") == 2
-    assert "YYYY-MM-DD" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "YYYY-MM-DD" in err
+    assert "Write a date such as 2020-01-01." in err
+    assert "Fix the before." not in err
 
 
 def test_decide_accepts_the_text_too_long_rule(root: Path) -> None:

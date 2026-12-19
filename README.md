@@ -201,7 +201,9 @@ matches stays closed and counts as undated. When a run fails, or a folder is
 skipped, the old rows with a date on or after `before`, or with no date, are
 removed. For a source with `before`, `facts evidence index` prints two more
 counts: `indexed N, held N, metadata N, dropped N, skipped by date N,
-undated N, errors N.` With no `before`, nothing changes.
+undated N, errors N.` When such a source fails, its line shows
+`cut by date N`, the number of old rows that the cut removed. With no
+`before`, nothing changes.
 
 The index file must be outside every git repo, the data root too: darzi
 refuses an index inside one.

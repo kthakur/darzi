@@ -30,7 +30,7 @@ from darzi.evidence.config import (
 )
 from darzi.evidence.read_files import read_files
 from darzi.evidence.read_git import read_git
-from darzi.evidence.read_mail import read_mail
+from darzi.evidence.read_mail import read_mail, utc_day
 from darzi.evidence.rules import (
     ACTIONS,
     ALL_REFS,
@@ -234,17 +234,15 @@ def _before_cut(rows: Sequence[Item], before: date | None) -> list[Item]:
     """Return the old `rows` that the `before` cut keeps.
 
     With no `before`, each row stays. With `before`, a row stays only when
-    its UTC date is before that day; a row with no date that parses goes.
+    its UTC date is before that day. A row whose date is not in the reader's
+    form (`utc_day`) is undated and goes.
     """
     if before is None:
         return list(rows)
     kept: list[Item] = []
     for row in rows:
-        try:
-            day = date.fromisoformat(row.date[:10])
-        except ValueError:
-            continue
-        if day < before:
+        day = utc_day(row.date)
+        if day is not None and day < before:
             kept.append(row)
     return kept
 

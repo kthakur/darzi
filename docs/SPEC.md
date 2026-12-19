@@ -1244,12 +1244,14 @@ A mail source can have the optional key `before`, an ISO date: a TOML date
 (`before = 2020-01-01`) or the text `"2020-01-01"`. Each other value (a date
 and time too) is invalid input (exit code 2), and so is `before` on a git or a
 files source. Each message whose UTC `Date` is on or after `before`, and each
-message with no `Date` or a `Date` that cannot be parsed ("undated"), is
+message with no `Date`, more than one `Date`, or a `Date` that cannot be
+parsed or has no UTC form ("undated"), is
 skipped before the reader makes an item: no text and no row. With `before`, a
 file that a `never_open` rule matches is still never opened; it is undated and
 gets no row. When the source fails as a whole or a folder is skipped, the cut
 applies to the kept old rows too: an old row with a date on or after `before`, or with
-no date, is removed. With no `before`, nothing changes.
+no date in the reader's form (`YYYY-MM-DDTHH:MM:SSZ`, UTC), is removed. With
+no `before`, nothing changes.
 
 ### Hold rules and decisions (E-2)
 

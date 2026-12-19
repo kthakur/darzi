@@ -12,9 +12,10 @@ import email
 import email.policy
 import fnmatch
 import os
+import re
 import stat
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.message import EmailMessage, MIMEPart
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -25,6 +26,9 @@ from darzi.evidence.config import HoldRule, SourceConfig
 from darzi.evidence.extract import ExtractError, read_bytes
 from darzi.evidence.rules import Decision, apply, match_rule
 from darzi.paths import is_dir
+
+DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_DATE_FORM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 MBOX_SUFFIX = ".mbox"
 EMLX_SUFFIX = ".emlx"
@@ -182,7 +186,36 @@ def _utc(msg: EmailMessage) -> datetime | None:
 def _date(msg: EmailMessage) -> str:
     """Return the `Date` of `msg` as ISO 8601 in UTC, or "" when it has none."""
     when = _utc(msg)
-    return "" if when is None else when.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return "" if when is None else when.strftime(DATE_FORMAT)
+
+
+def utc_day(text: str) -> date | None:
+    """Return the UTC day of a date in the reader's form, else None (undated).
+
+    The reader's form is `YYYY-MM-DDTHH:MM:SSZ`. Each other text, also a
+    date with an offset or with more text after it, gives None.
+    """
+    if not _DATE_FORM.fullmatch(text):
+        return None
+    try:
+        return datetime.strptime(text, DATE_FORMAT).date()
+    except ValueError:
+        return None
+
+
+def _cut_day(msg: EmailMessage) -> date | None:
+    """Return the UTC day of `msg` for the `before` cut, else None (undated).
+
+    A message with more than one `Date`, or with a `Date` that has no UTC
+    form (a year after 9999), is undated.
+    """
+    if len(msg.get_all("Date", [])) != 1:
+        return None
+    try:
+        text = _date(msg)
+    except OverflowError:
+        return None
+    return utc_day(text)
 
 
 def _addresses(msg: EmailMessage, name: str) -> list[str]:
@@ -404,11 +437,11 @@ def read_mail(
         try:
             msg = _message(root, rel)
             if cut is not None:
-                when = _utc(msg)
-                if when is None:
+                day = _cut_day(msg)
+                if day is None:
                     undated += 1
                     continue
-                if when.date() >= cut:
+                if day >= cut:
                     by_date += 1
                     continue
             item, fields = _item(src, folder, rel, msg, owners, text_limit)
