@@ -303,7 +303,8 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     conn = open_index(config.index)
     try:
         folders = None if result.failed else result.skipped
-        rows = _before_cut(rows_of_folders(conn, src.id, folders), src.before)
+        stored = rows_of_folders(conn, src.id, folders)
+        rows = _before_cut(stored, src.before)
         old, old_dropped = _recheck(rows, config.holds, decisions)
         replace_source(conn, src.id, [*kept, *old], check=check)
     finally:
@@ -312,9 +313,12 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     dropped += net_dropped
     old_dropped += _after_net(old, net)[1]
     if result.failed:
+        cut_old = (
+            "" if src.before is None else f"cut by date {len(stored) - len(rows)}, "
+        )
         print(
             f"{src.id}: not indexed. The old rows stay, checked again against "
-            f"the hold rules and decisions: dropped {old_dropped}. "
+            f"the hold rules and decisions: {cut_old}dropped {old_dropped}. "
             f"errors {errors}."
         )
         return 1

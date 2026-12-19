@@ -360,9 +360,26 @@ def test_before_cuts_the_old_rows_of_a_failed_run(
     set_before(root, "2020-01-01")
     capsys.readouterr()
     assert run(root, "index", "mail-test") == 1
-    assert "The old rows stay" in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        "mail-test: not indexed. The old rows stay, checked again against the "
+        "hold rules and decisions: cut by date 3, dropped 0. errors 1.\n"
+    )
     assert run(root, "search", "Install", "--json") == 0
     assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
+
+
+def test_without_before_the_failure_line_is_unchanged(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    assert capsys.readouterr().out == (
+        "mail-test: not indexed. The old rows stay, checked again against the "
+        "hold rules and decisions: dropped 0. errors 1.\n"
+    )
 
 
 def test_before_on_a_git_source_is_exit_2(

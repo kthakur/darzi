@@ -1381,7 +1381,9 @@ Run from the data root. Section 6 lists them.
 - `facts evidence index SOURCE_ID`: reads one source and replaces its rows.
   Prints the counts: indexed, held, metadata, dropped, errors. For a mail
   source with `before`, the line is `ID: indexed N, held N, metadata N,
-  dropped N, skipped by date N, undated N, errors N.` Exit code 0, or
+  dropped N, skipped by date N, undated N, errors N.` When such a source
+  fails as a whole, the failure line adds `cut by date N` (the old rows that
+  the cut removed) before `dropped N`. Exit code 0, or
   1 when errors > 0. A source that failed as a whole keeps its old rows (see
   Readers).
 - `facts evidence held [--source ID]`: groups the `held` rows by source and
