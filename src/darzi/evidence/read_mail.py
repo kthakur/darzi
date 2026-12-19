@@ -14,7 +14,7 @@ import fnmatch
 import os
 import stat
 from collections.abc import Sequence
-from datetime import UTC
+from datetime import UTC, datetime
 from email.message import EmailMessage, MIMEPart
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -165,18 +165,24 @@ def _header(msg: EmailMessage, name: str) -> str:
     return "" if value is None else " ".join(str(value).split())
 
 
-def _date(msg: EmailMessage) -> str:
-    """Return the `Date` of `msg` as ISO 8601 in UTC, or "" when it has none."""
+def _utc(msg: EmailMessage) -> datetime | None:
+    """Return the `Date` of `msg` in UTC, or None when it has none that parses."""
     text = _header(msg, "Date")
     if not text:
-        return ""
+        return None
     try:
         when = parsedate_to_datetime(text)
     except (TypeError, ValueError):
-        return ""
+        return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
-    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return when.astimezone(UTC)
+
+
+def _date(msg: EmailMessage) -> str:
+    """Return the `Date` of `msg` as ISO 8601 in UTC, or "" when it has none."""
+    when = _utc(msg)
+    return "" if when is None else when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _addresses(msg: EmailMessage, name: str) -> list[str]:
@@ -357,6 +363,11 @@ def read_mail(
     Only the `.mbox` folders that match a glob in `src.include` are read. A
     file that the reader cannot read is one error entry. The text of an item
     goes into the item only through the owner's decisions (`apply`).
+
+    With `src.before`, a message whose UTC date is on or after that day is
+    skipped (`skipped_by_date`), and a message with no date that parses is
+    skipped too (`undated`), before it becomes an item. A file that a
+    `never_open` rule matches stays closed and counts as `undated`.
     """
     where = str(src.path)
     if src.kind != "mail":
@@ -373,12 +384,18 @@ def read_mail(
     owners = frozenset(a.lower() for a in src.owner_addresses)
     taken: set[str] = set()
     closed = [r for r in rules if r.never_open]
+    cut = src.before
+    by_date = undated = 0
     # The source path is the owner's setting: a link there is followed one
     # time. Under it, no link is followed.
     root = src.path.resolve()
     for folder, rel in _mail_files(root, src.include, result.errors):
         rule = match_rule(closed, {"folder": folder, "name": PurePosixPath(rel).name})
         if rule is not None:
+            if cut is not None:
+                # The file stays closed, so its date is unknown.
+                undated += 1
+                continue
             item = _unopened(src, folder, rel, _unique_ref(rel, taken))
             kept = apply(item, rule, decisions)
             if kept is not None:
@@ -386,6 +403,14 @@ def read_mail(
             continue
         try:
             msg = _message(root, rel)
+            if cut is not None:
+                when = _utc(msg)
+                if when is None:
+                    undated += 1
+                    continue
+                if when.date() >= cut:
+                    by_date += 1
+                    continue
             item, fields = _item(src, folder, rel, msg, owners, text_limit)
         except _BadEmlx as exc:
             result.errors.append((rel, f"The mail file {rel} {exc}. {FIX_FILE}"))
@@ -403,4 +428,4 @@ def read_mail(
         kept = apply(item, match_rule(rules, fields), decisions)
         if kept is not None:
             result.items.append(kept)
-    return result
+    return dataclasses.replace(result, skipped_by_date=by_date, undated=undated)

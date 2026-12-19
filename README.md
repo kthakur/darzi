@@ -162,6 +162,7 @@ kind = "mail"
 path = "~/mail"                   # Apple Mail: each .mbox is a folder of .emlx files
 include = ["Work.mbox/*"]
 owner_addresses = ["owner@example.com"]
+before = 2020-01-01               # optional, mail only: skip mail from this day on
 
 [[evidence.source]]
 id = "git-work"
@@ -191,6 +192,16 @@ never_open = true
 `include` holds globs of the folders (for git, the repos) to read. `fields`
 can be `subject`, `body`, `folder`, `name` and `from`. A relative path is
 relative to the data root. An unknown key is invalid input.
+
+`before` (mail sources only) is a date: `before = 2020-01-01` or
+`before = "2020-01-01"`. The reader then skips each message whose UTC `Date`
+is on or after that day, and each message with no `Date` that it can read
+("undated"), before it stores anything. A file that a `never_open` rule
+matches stays closed and counts as undated. When a run fails, or a folder is
+skipped, the old rows with a date on or after `before`, or with no date, are
+removed. For a source with `before`, `facts evidence index` prints two more
+counts: `indexed N, held N, metadata N, dropped N, skipped by date N,
+undated N, errors N.` With no `before`, nothing changes.
 
 The index file must be outside every git repo, the data root too: darzi
 refuses an index inside one.

@@ -45,7 +45,8 @@ class ReadResult:
     missing folder, a git that is too old): the reader read nothing, and the
     index keeps the old rows of the source. `skipped` names the folders (git
     repos) that the reader refused or could not read: the index keeps their
-    old rows.
+    old rows. `skipped_by_date` and `undated` count the messages that the
+    `before` cut of a mail source skipped; with no `before` they are 0.
     """
 
     items: list[Item] = field(default_factory=lambda: list[Item]())
@@ -54,6 +55,8 @@ class ReadResult:
     )
     failed: bool = False
     skipped: list[str] = field(default_factory=lambda: list[str]())
+    skipped_by_date: int = 0
+    undated: int = 0
 
 
 def source_failed(where: str, reason: str) -> ReadResult:

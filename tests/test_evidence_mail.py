@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from darzi.evidence.rules import Decision
 from darzi.evidence.store import open_index, replace_source, search
 
 OWNER = "test.person@example.com"
+INBOX = "Acme.mbox/INBOX.mbox"
 PAY = HoldRule("pay", ("salary", "payslip"), ("subject", "body", "name"), False)
 PLIST = (
     b'<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -34,12 +36,14 @@ def message(
     sender: str = "Acme Team <team@example.com>",
     to: str = f"Test Person <{OWNER}>",
     subject: str = "Install flow",
-    date: str = "Thu, 15 Jan 2026 10:00:00 +0000",
+    date: str | None = "Thu, 15 Jan 2026 10:00:00 +0000",
     body: str = "The pgwidget install flow is ready.",
     extra: str = "",
 ) -> bytes:
-    """Return a plain-text RFC 822 message."""
-    lines = [f"From: {sender}", f"To: {to}", f"Subject: {subject}", f"Date: {date}"]
+    """Return a plain-text RFC 822 message. `date=None` leaves out `Date`."""
+    lines = [f"From: {sender}", f"To: {to}", f"Subject: {subject}"]
+    if date is not None:
+        lines.append(f"Date: {date}")
     if msgid is not None:
         lines.append(f"Message-ID: {msgid}")
     if extra:
@@ -61,13 +65,14 @@ def put(root: Path, folder: str, name: str, data: bytes) -> Path:
     return path
 
 
-def source(root: Path, *include: str) -> SourceConfig:
+def source(root: Path, *include: str, before: date | None = None) -> SourceConfig:
     return SourceConfig(
         id="mail-test",
         kind="mail",
         path=root,
         include=include or ("Acme.mbox/INBOX.mbox",),
         owner_addresses=(OWNER,),
+        before=before,
     )
 
 
@@ -77,8 +82,10 @@ def read(
     rules: tuple[HoldRule, ...] = (),
     decisions: tuple[Decision, ...] = (),
     text_limit: int = 20000,
+    before: date | None = None,
 ) -> ReadResult:
-    return read_mail(source(root, *include), rules, decisions, text_limit)
+    src = source(root, *include, before=before)
+    return read_mail(src, rules, decisions, text_limit)
 
 
 def only(res: ReadResult) -> Item:
@@ -512,3 +519,87 @@ def test_thread_from_references(tmp_path: Path) -> None:
         ("m2@example.com", "m1@example.com"),
         ("m3@example.com", "m2@example.com"),
     ]
+
+
+# --- the date cut: before -----------------------------------------------------
+
+CUT = date(2020, 1, 1)
+
+
+def put_dated(root: Path, n: int, when: str | None, folder: str = INBOX) -> None:
+    """Write message `n` with the `Date` header `when` (None: no header)."""
+    raw = message(msgid=f"<d{n}@example.com>", date=when, body=f"Body {n}.")
+    put(root, folder, f"{n}.emlx", emlx(raw))
+
+
+def test_before_keeps_a_message_before_the_cut(tmp_path: Path) -> None:
+    put_dated(tmp_path, 1, "Tue, 31 Dec 2019 23:59:59 +0000")
+    res = read(tmp_path, before=CUT)
+    assert only(res).ref == "d1@example.com"
+    assert only(res).text.strip() == "Body 1."
+    assert (res.skipped_by_date, res.undated) == (0, 0)
+
+
+def test_before_skips_a_message_on_and_after_the_cut(tmp_path: Path) -> None:
+    put_dated(tmp_path, 1, "Wed, 01 Jan 2020 00:00:00 +0000")
+    put_dated(tmp_path, 2, "Mon, 15 Mar 2021 09:00:00 +0000")
+    res = read(tmp_path, before=CUT)
+    assert (res.items, res.errors) == ([], [])
+    assert (res.skipped_by_date, res.undated) == (2, 0)
+
+
+def test_before_compares_the_utc_date(tmp_path: Path) -> None:
+    # Local date 2019-12-31, UTC date 2020-01-01: skipped.
+    put_dated(tmp_path, 1, "Tue, 31 Dec 2019 20:00:00 -0500")
+    # Local date 2020-01-01, UTC date 2019-12-31: kept.
+    put_dated(tmp_path, 2, "Wed, 01 Jan 2020 01:00:00 +0200")
+    res = read(tmp_path, before=CUT)
+    assert only(res).ref == "d2@example.com"
+    assert (res.skipped_by_date, res.undated) == (1, 0)
+
+
+def test_before_skips_a_message_with_no_or_a_bad_date_as_undated(
+    tmp_path: Path,
+) -> None:
+    put_dated(tmp_path, 1, None)
+    put_dated(tmp_path, 2, "not a date at all")
+    put_dated(tmp_path, 3, "Tue, 31 Dec 2019 10:00:00 +0000")
+    res = read(tmp_path, before=CUT)
+    assert only(res).ref == "d3@example.com"
+    assert (res.skipped_by_date, res.undated) == (0, 2)
+
+
+def test_before_never_opens_a_never_open_file_and_counts_it_undated(
+    tmp_path: Path,
+) -> None:
+    secrets = HoldRule("credentials", ("passwords",), ("folder",), True)
+    # Not an .emlx file: an open would give an error, not a count.
+    put(tmp_path, "Acme.mbox/Passwords.mbox", "1.emlx", b"not opened")
+    res = read(tmp_path, "Acme.mbox/*", rules=(secrets,), before=CUT)
+    assert (res.items, res.errors) == ([], [])
+    assert (res.skipped_by_date, res.undated) == (0, 1)
+
+
+def test_before_gives_the_same_result_on_a_second_run(tmp_path: Path) -> None:
+    put_dated(tmp_path, 1, "Tue, 31 Dec 2019 10:00:00 +0000")
+    put_dated(tmp_path, 2, "Wed, 01 Jan 2020 10:00:00 +0000")
+    put_dated(tmp_path, 3, None)
+    first = read(tmp_path, before=CUT)
+    assert first == read(tmp_path, before=CUT)
+    assert [i.ref for i in first.items] == ["d1@example.com"]
+
+
+def test_no_before_changes_nothing(tmp_path: Path) -> None:
+    put_dated(tmp_path, 1, "Tue, 31 Dec 2019 10:00:00 +0000")
+    put_dated(tmp_path, 2, "Wed, 01 Jan 2020 10:00:00 +0000")
+    put_dated(tmp_path, 3, None)
+    put_dated(tmp_path, 4, "not a date at all")
+    res = read(tmp_path)
+    assert res.errors == []
+    assert [(i.ref, i.date) for i in res.items] == [
+        ("d1@example.com", "2019-12-31T10:00:00Z"),
+        ("d2@example.com", "2020-01-01T10:00:00Z"),
+        ("d3@example.com", ""),
+        ("d4@example.com", ""),
+    ]
+    assert (res.skipped_by_date, res.undated) == (0, 0)

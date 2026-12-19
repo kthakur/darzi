@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -110,6 +111,52 @@ def test_config_unknown_kind_is_exit_2_error(tmp_path: Path) -> None:
     with pytest.raises(InputError, match="mail-test") as info:
         load_evidence_config(root)
     assert "mail, git or files" in str(info.value)
+
+
+def test_a_mail_source_has_no_before_by_default(tmp_path: Path) -> None:
+    (src,) = load_evidence_config(write_facts_toml(tmp_path)).sources
+    assert src.before is None
+
+
+@pytest.mark.parametrize("value", ["2020-01-01", '"2020-01-01"'])
+def test_before_is_a_toml_date_or_an_iso_text(tmp_path: Path, value: str) -> None:
+    text = ONE_SOURCE + f"before = {value}\n"
+    (src,) = load_evidence_config(write_facts_toml(tmp_path, text)).sources
+    assert src.before == date(2020, 1, 1)
+
+
+@pytest.mark.parametrize("kind", ["git", "files"])
+def test_before_on_a_source_that_is_not_mail_is_an_error(
+    tmp_path: Path, kind: str
+) -> None:
+    text = ONE_SOURCE.replace('"mail"', f'"{kind}"') + "before = 2020-01-01\n"
+    with pytest.raises(InputError, match="before") as info:
+        load_evidence_config(write_facts_toml(tmp_path, text))
+    assert "mail-test" in str(info.value)
+    assert "only for a mail source" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2020-01-01T10:00:00",
+        "2020-01-01T10:00:00Z",
+        "10:00:00",
+        '"2020-1-1"',
+        '"2020-13-01"',
+        '"01/01/2020"',
+        '"2020-01-01T00:00:00"',
+        '""',
+        "20200101",
+        "true",
+        '["2020-01-01"]',
+    ],
+)
+def test_an_invalid_before_is_an_error(tmp_path: Path, value: str) -> None:
+    text = ONE_SOURCE + f"before = {value}\n"
+    with pytest.raises(InputError, match="before") as info:
+        load_evidence_config(write_facts_toml(tmp_path, text))
+    assert "YYYY-MM-DD" in str(info.value)
 
 
 @pytest.mark.parametrize(

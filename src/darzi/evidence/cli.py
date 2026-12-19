@@ -15,6 +15,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from datetime import date
 from pathlib import Path
 from typing import cast
 
@@ -229,6 +230,25 @@ def _recheck(
     return kept, dropped
 
 
+def _before_cut(rows: Sequence[Item], before: date | None) -> list[Item]:
+    """Return the old `rows` that the `before` cut keeps.
+
+    With no `before`, each row stays. With `before`, a row stays only when
+    its UTC date is before that day; a row with no date that parses goes.
+    """
+    if before is None:
+        return list(rows)
+    kept: list[Item] = []
+    for row in rows:
+        try:
+            day = date.fromisoformat(row.date[:10])
+        except ValueError:
+            continue
+        if day < before:
+            kept.append(row)
+    return kept
+
+
 def _after_net(
     items: Sequence[Item], net: dict[str, Item | None]
 ) -> tuple[list[Item], int]:
@@ -258,7 +278,9 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
 
     The rows change only where the reader ran. A source that failed as a
     whole keeps all its old rows; a folder that the reader skipped (a git
-    repo that it refused or could not read) keeps its old rows.
+    repo that it refused or could not read) keeps its old rows. For a mail
+    source with `before`, the cut applies to these old rows too, and the
+    line adds the counts `skipped by date` and `undated` of the reader.
 
     In the same transaction, the safety net (`safety_net`) checks the
     `indexed` rows again with the index itself; the counts include what it
@@ -281,9 +303,8 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
     conn = open_index(config.index)
     try:
         folders = None if result.failed else result.skipped
-        old, old_dropped = _recheck(
-            rows_of_folders(conn, src.id, folders), config.holds, decisions
-        )
+        rows = _before_cut(rows_of_folders(conn, src.id, folders), src.before)
+        old, old_dropped = _recheck(rows, config.holds, decisions)
         replace_source(conn, src.id, [*kept, *old], check=check)
     finally:
         conn.close()
@@ -299,9 +320,14 @@ def _index(repo_arg: Path | None, source_id: str) -> int:
         return 1
     dropped += old_dropped
     counts = {s: sum(1 for i in kept if i.status == s) for s in STATUSES}
+    cut = (
+        ""
+        if src.before is None
+        else f"skipped by date {result.skipped_by_date}, undated {result.undated}, "
+    )
     print(
         f"{src.id}: indexed {counts['indexed']}, held {counts['held']}, "
-        f"metadata {counts['metadata']}, dropped {dropped}, errors {errors}."
+        f"metadata {counts['metadata']}, dropped {dropped}, {cut}errors {errors}."
     )
     if result.skipped:
         names = ", ".join(result.skipped)

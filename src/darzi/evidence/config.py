@@ -4,8 +4,10 @@ A path in this section can start with `~`; a relative path is relative to the
 data root. No environment variable sets or replaces a value.
 """
 
+import re
 import tomllib
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -21,7 +23,8 @@ SOURCE_KINDS: tuple[SourceKind, ...] = ("mail", "git", "files")
 HOLD_FIELDS = ("subject", "body", "folder", "name", "from")
 
 _EVIDENCE_KEYS = ("index", "text_limit", "source", "hold")
-_SOURCE_KEYS = ("id", "kind", "path", "include", "owner_addresses")
+_SOURCE_KEYS = ("id", "kind", "path", "include", "owner_addresses", "before")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _HOLD_KEYS = ("rule", "words", "fields", "never_open")
 
 
@@ -34,6 +37,8 @@ class SourceConfig:
     path: Path
     include: tuple[str, ...]
     owner_addresses: tuple[str, ...]
+    before: date | None = None
+    """Mail only: the reader skips each message dated on or after this day."""
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,14 @@ def _source(path: Path, root: Path, table: dict[str, Any]) -> SourceConfig:
         raise InputError(
             f"{where} kind {kind!r} is not known. Write mail, git or files."
         )
+    before = None
+    if "before" in table:
+        if kind != "mail":
+            raise InputError(
+                f"{where} before is only for a mail source, not for kind {kind}. "
+                "Remove the before key."
+            )
+        before = _before(where, table["before"])
     return SourceConfig(
         id=source_id,
         kind=kind,
@@ -142,6 +155,25 @@ def _source(path: Path, root: Path, table: dict[str, Any]) -> SourceConfig:
         owner_addresses=_texts(
             where, "owner_addresses", table.get("owner_addresses", []), empty=True
         ),
+        before=before,
+    )
+
+
+def _before(where: str, value: Any) -> date:
+    """Return the `before` date: a TOML date or a "YYYY-MM-DD" text.
+
+    A date and time, or any other value, raises InputError.
+    """
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and _ISO_DATE.fullmatch(value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise InputError(
+        f"{where} before must be a date, YYYY-MM-DD, for example "
+        "before = 2020-01-01. Fix the before."
     )
 
 
@@ -186,7 +218,8 @@ def load_evidence_config(root: Path) -> EvidenceConfig:
     `~/.local/share/darzi/evidence.db`, text_limit 20000, no source and no
     hold rule. Raises InputError for invalid TOML, an unknown key, a value of
     the wrong type, an unknown source `kind` (the message names the source
-    id), an unknown hold field, or two sources or rules with the same name.
+    id), an unknown hold field, two sources or rules with the same name, or
+    a `before` that is not a date or is on a source that is not mail.
     """
     path = root / FACTS_TOML
     section: Any = _read(path).get("evidence")

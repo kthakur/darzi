@@ -5,6 +5,11 @@
 - README: the evidence index set-up, its order of work and its limits, and
   the text mode of the privacy scan (#94). The README has no upper line limit
   now.
+- Evidence: the optional key `before` for mail sources (#97). The mail reader
+  skips each message whose UTC date is on or after `before`, and each message
+  with no date ("undated"); no text and no row is stored. The cut applies to
+  the old rows of a failed run too. `facts evidence index` prints the counts
+  `skipped by date` and `undated` for a source with `before`.
 
 ## 0.4.0 (16 December 2026)
 
