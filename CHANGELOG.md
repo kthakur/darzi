@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- README: the evidence index set-up, its order of work and its limits, and
+  the text mode of the privacy scan (#94). The README has no upper line limit
+  now.
+
 ## 0.4.0 (16 December 2026)
 
 Evidence index (docs/SPEC.md section 16). darzi can index the owner's own
