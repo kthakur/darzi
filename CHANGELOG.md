@@ -1,10 +1,25 @@
 # Changes
 
-## Unreleased
+## 0.5.0 (19 December 2026)
+
+A date cut for mail sources, and README docs for the evidence index. A mail
+source of `facts evidence` can have the optional key `before`: the mail
+reader stores no message whose UTC date is on or after that date, and no
+message without a date. The README now describes the set-up of the evidence
+index, its order of work and its limits, and the text mode of the privacy
+scan. The README has no upper line limit. No check rule, hash or record
+format of runs changes.
 
 - README: the evidence index set-up, its order of work and its limits, and
   the text mode of the privacy scan (#94). The README has no upper line limit
   now.
+- Evidence: the optional key `before` for mail sources (#97). The mail reader
+  skips each message whose UTC date is on or after `before`, and each message
+  with no date ("undated"); no text and no row is stored. The cut applies to
+  the old rows of a failed run too. `facts evidence index` prints the counts
+  `skipped by date` and `undated` for a source with `before`. When such a
+  source fails, its line shows `cut by date N`: the old rows that the cut
+  removed.
 
 ## 0.4.0 (16 December 2026)
 

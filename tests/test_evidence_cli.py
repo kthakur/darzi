@@ -290,6 +290,144 @@ def test_kept_rows_follow_a_new_drop_decision(
     assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
 
 
+def set_before(root: Path, value: str) -> None:
+    """Add `before = value` to the mail source in facts.toml of `root`."""
+    toml = root / "facts.toml"
+    text = toml.read_text(encoding="utf-8")
+    line = 'owner_addresses = ["test.person@example.com"]\n'
+    assert line in text
+    toml.write_text(text.replace(line, f"{line}before = {value}\n"), "utf-8")
+
+
+def add_dated(root: Path) -> None:
+    """Add four mails: before the cut, on it, after it, and with no Date."""
+    add_mail(root, 1, date="Tue, 31 Dec 2019 10:00:00 +0000")
+    add_mail(root, 2, date="Wed, 01 Jan 2020 10:00:00 +0000")
+    add_mail(root, 3, date="Tue, 31 Dec 2019 20:00:00 -0500")
+    raw = message(msgid="<m4@example.com>", date=None)
+    put(mail_root(root), INBOX, "4.emlx", emlx(raw))
+
+
+def test_index_with_before_prints_the_two_new_counts(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    set_before(root, "2020-01-01")
+    assert run(root, "index", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert (
+        "mail-test: indexed 1, held 0, metadata 0, dropped 0, "
+        "skipped by date 2, undated 1, errors 0.\n"
+    ) in out
+    assert run(root, "search", "Install", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
+
+
+def test_index_with_before_gives_the_same_rows_on_a_second_run(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    set_before(root, '"2020-01-01"')
+    assert run(root, "index", "mail-test") == 0
+    capsys.readouterr()
+    assert run(root, "search", "Install", "--json") == 0
+    first = found(capsys)
+    assert run(root, "index", "mail-test") == 0
+    assert "skipped by date 2, undated 1," in capsys.readouterr().out
+    assert run(root, "search", "Install", "--json") == 0
+    assert found(capsys) == first
+
+
+def test_index_without_before_changes_nothing(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    assert run(root, "index", "mail-test") == 0
+    out = capsys.readouterr().out
+    assert "mail-test: indexed 4, held 0, metadata 0, dropped 0, errors 0.\n" in out
+    assert "skipped by date" not in out and "undated" not in out
+    assert run(root, "search", "Install", "--json") == 0
+    refs = sorted(r["ref"] for r in found(capsys))
+    assert refs == [f"m{n}@example.com" for n in (1, 2, 3, 4)]
+
+
+def test_before_cuts_the_old_rows_of_a_failed_run(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    set_before(root, "2020-01-01")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    assert capsys.readouterr().out == (
+        "mail-test: not indexed. The old rows stay, checked again against the "
+        "hold rules and decisions: cut by date 3, dropped 0. errors 1.\n"
+    )
+    assert run(root, "search", "Install", "--json") == 0
+    assert [r["ref"] for r in found(capsys)] == ["m1@example.com"]
+
+
+def test_before_cuts_an_old_row_whose_date_is_not_in_the_reader_form(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for n in (1, 2, 3):
+        add_mail(root, n, date="Tue, 10 Dec 2019 10:00:00 +0000")
+    assert run(root, "index", "mail-test") == 0
+    with sqlite3.connect(tmp_path / "store" / "evidence.db") as conn:
+        for ref, stored in (
+            ("m1@example.com", "2019-12-31garbage"),
+            ("m2@example.com", "2019-12-31T23:00:00-05:00"),
+        ):
+            conn.execute("UPDATE items SET date = ? WHERE ref = ?", (stored, ref))
+    conn.close()
+    mail_root(root).rename(tmp_path / "moved")
+    set_before(root, "2020-01-01")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    assert "cut by date 2, dropped 0." in capsys.readouterr().out
+    assert run(root, "search", "Install", "--json") == 0
+    rows = found(capsys)
+    assert [(r["ref"], r["date"]) for r in rows] == [
+        ("m3@example.com", "2019-12-10T10:00:00Z")
+    ]
+
+
+def test_without_before_the_failure_line_is_unchanged(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_dated(root)
+    assert run(root, "index", "mail-test") == 0
+    mail_root(root).rename(tmp_path / "moved")
+    capsys.readouterr()
+    assert run(root, "index", "mail-test") == 1
+    assert capsys.readouterr().out == (
+        "mail-test: not indexed. The old rows stay, checked again against the "
+        "hold rules and decisions: dropped 0. errors 1.\n"
+    )
+
+
+def test_before_on_a_git_source_is_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = git_root(tmp_path)
+    toml = data / "facts.toml"
+    toml.write_text(toml.read_text("utf-8") + "before = 2020-01-01\n", "utf-8")
+    assert run(data, "index", "git-test") == 2
+    assert "before is only for a mail source" in capsys.readouterr().err
+
+
+def test_an_invalid_before_is_exit_2(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    set_before(root, "2020-01-01T10:00:00")
+    assert run(root, "index", "mail-test") == 2
+    err = capsys.readouterr().err
+    assert "YYYY-MM-DD" in err
+    assert "Write a date such as 2020-01-01." in err
+    assert "Fix the before." not in err
+
+
 def test_decide_accepts_the_text_too_long_rule(root: Path) -> None:
     assert run(root, "decide", "mail-test", "text-too-long", "read") == 0
 
