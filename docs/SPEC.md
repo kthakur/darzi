@@ -725,6 +725,7 @@ The evidence index (section 16):
 | E-5 | File-tree reader and text extraction | Tests of Task 6 pass. |
 | E-6 | `facts evidence` commands and page check | Tests of Task 7 pass. |
 | E-7 | Release `v0.4.0` | CI passes on the tag. |
+| E-8 | Outlook for Mac archive (`.olm`) reader, release `v0.6.0` | Tests of issue #100 pass. CI passes on the tag. |
 
 "Task N" is the task text in the issue of the row: Task 2 is E-1, and so on to
 Task 7, which is E-6.
@@ -1319,6 +1320,31 @@ text, and a row that a `drop` decision now covers is removed.
   link (to a file or a folder) in an included `.mbox` folder, a pipe or other
   file that is not a regular file, and a file over 64 MiB are each one error
   entry.
+- **Outlook for Mac archive** (`kind = "mail"`, `path` is a file that ends in
+  `.olm`). The reader opens the zip read-only and unpacks nothing to disk. It
+  reads only entries `Accounts/<account>/com.microsoft.__Messages/<folder>/<name>.xml`
+  that are not under `com.microsoft.__Attachments`. The folder of an item is
+  `<account>/<folder>`; `include` globs match it (for example `*/Inbox`).
+  Fields:
+  - `ref`: `OPFMessageCopyMessageID` without angle brackets, else the entry
+    path. A repeated id gets `#2`, `#3` in entry-path order (same as `.emlx`).
+  - date: `OPFMessageCopySentTime`, else `OPFMessageCopyReceivedTime` (ISO
+    8601 with no zone, read as UTC). `before` uses this date.
+  - title: `OPFMessageCopySubject`.
+  - people: the `OPFContactEmailAddressAddress` values of From, To and CC.
+  - `thread`: first id of `OPFMessageCopyReferences`, else
+    `OPFMessageCopyInReplyTo`, else `ref`.
+  - body: `OPFMessageCopyBody`, else `OPFMessageCopyHTMLBody` with the tags
+    removed.
+  - attachments: the `OPFAttachmentName` of each `messageAttachment` (names
+    only; the reader never opens attachment entries).
+  - `sent_by_owner`: the From address is in `owner_addresses`.
+  - A `never_open` rule applies to the folder and the entry name.
+  - Each of these is one error entry, not a stop: XML that does not parse;
+    XML with a DOCTYPE or an entity declaration; an entry over 64 MiB
+    uncompressed (checked from the zip header and again while reading).
+  - A missing file, a link, or a file that is not a zip is a source error
+    (old rows stay, exit 1).
 - **Git** (`kind = "git"`): each repo in the source folder that matches
   `include`, read with `git log --all`. `ref` is `<repo name>@<hash>`. The
   text is the full message and the names of the changed files.
