@@ -113,6 +113,15 @@ def test_config_unknown_kind_is_exit_2_error(tmp_path: Path) -> None:
     assert "mail, git or files" in str(info.value)
 
 
+def test_a_mail_path_can_be_an_olm_file(tmp_path: Path) -> None:
+    text = ONE_SOURCE.replace('"/archive/mail"', '"archive/Archive.olm"')
+    text = text.replace('"Acme.mbox/*"', '"*/Inbox"')
+    (src,) = load_evidence_config(write_facts_toml(tmp_path, text)).sources
+    assert src.kind == "mail"
+    assert src.path == tmp_path / "archive" / "Archive.olm"
+    assert src.include == ("*/Inbox",)
+
+
 def test_a_mail_source_has_no_before_by_default(tmp_path: Path) -> None:
     (src,) = load_evidence_config(write_facts_toml(tmp_path)).sources
     assert src.before is None

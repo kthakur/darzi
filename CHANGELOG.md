@@ -1,5 +1,22 @@
 # Changes
 
+## 0.6.0 (19 December 2026)
+
+Outlook for Mac archives as a mail source. The `path` of a mail source of
+`facts evidence` can now be an Outlook for Mac archive (`.olm`). The reader
+gives the same items as for Apple Mail, so hold rules, decisions, `before`,
+`held` and `check` work with no change. No check rule, hash or record format
+of runs changes. No new dependency.
+
+- Evidence: the Outlook for Mac archive reader (#100). The reader opens the
+  zip read-only, unpacks nothing to disk and reads only the message entries
+  under `Accounts/<account>/com.microsoft.__Messages/`. It never opens an
+  attachment, and skips calendar, contacts, tasks, notes and `Local/`.
+  `include` globs match `<account>/<folder>`. Message XML with a DOCTYPE or
+  an entity declaration, XML that does not parse, and an entry over 64 MiB
+  are each one error entry. A missing archive, a link or a file that is not
+  a zip fails the source, and its old rows stay.
+
 ## 0.5.0 (19 December 2026)
 
 A date cut for mail sources, and README docs for the evidence index. A mail
