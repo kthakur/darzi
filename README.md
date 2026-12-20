@@ -55,10 +55,10 @@ at or above the current folder that has `master.yaml`, or `--repo PATH`.
 | `allowed_signers` | Your public approval key | You |
 
 The data root installs darzi from this repo at a release tag, for example
-`v0.5.0` (`<owner>` is the account that holds this repo):
+`v0.6.0` (`<owner>` is the account that holds this repo):
 
 ```sh
-uv add "darzi @ git+https://github.com/<owner>/darzi@v0.5.0"
+uv add "darzi @ git+https://github.com/<owner>/darzi@v0.6.0"
 ```
 
 After a new tag, change the tag in the `pyproject.toml` of the data root.
@@ -160,6 +160,7 @@ text_limit = 20000                           # the default: characters per item
 id = "mail-work"
 kind = "mail"
 path = "~/mail"                   # Apple Mail: each .mbox is a folder of .emlx files
+                                  # (or an Outlook for Mac archive: "~/Archive.olm")
 include = ["Work.mbox/*"]
 owner_addresses = ["owner@example.com"]
 before = 2020-01-01               # optional, mail only: skip mail from this day on
@@ -446,8 +447,11 @@ red. It checks that each quote is in the post and that each fact exists.
 
 ### The evidence index
 
-- **Mail:** Apple Mail `.emlx` files only, in `.mbox` folders. A mail file
-  over 64 MiB is an error entry.
+- **Mail:** Apple Mail `.emlx` files in `.mbox` folders, or one Outlook for
+  Mac archive (`path` ends in `.olm`; `include` globs match
+  `<account>/<folder>`, for example `*/Inbox`). The reader never opens an
+  attachment, and reads no calendar, contacts, tasks or notes. A mail file or
+  archive entry over 64 MiB is an error entry.
 - **Git:** the reader needs git 2.44 or later. It reads `git log --all`: the
   message and the names of the changed files, not the file contents. It
   refuses a repo with a partial clone, a promisor remote or an include in its

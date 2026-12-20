@@ -35,6 +35,7 @@ class SourceConfig:
     id: str
     kind: SourceKind
     path: Path
+    """A folder. For a mail source, also an Outlook for Mac archive (`.olm`)."""
     include: tuple[str, ...]
     owner_addresses: tuple[str, ...]
     before: date | None = None

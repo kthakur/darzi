@@ -393,7 +393,8 @@ def read_mail(
 ) -> ReadResult:
     """Read the Apple Mail source `src` and return its items and errors.
 
-    Only the `.mbox` folders that match a glob in `src.include` are read. A
+    A `path` that ends in `.olm` is an Outlook for Mac archive: `read_olm`
+    reads it. Only the `.mbox` folders that match a glob in `src.include` are read. A
     file that the reader cannot read is one error entry. The text of an item
     goes into the item only through the owner's decisions (`apply`).
 
@@ -409,6 +410,11 @@ def read_mail(
             f"The source {src.id} is of kind {src.kind}, not mail. "
             "Fix the kind in facts.toml.",
         )
+    # Imported here: read_olm imports the helpers of this module.
+    from darzi.evidence.read_olm import is_olm, read_olm
+
+    if is_olm(src.path):
+        return read_olm(src, rules, decisions, text_limit)
     if not is_dir(src.path):
         return source_failed(
             where, f"The mail folder {where} does not exist. Fix the source path."
