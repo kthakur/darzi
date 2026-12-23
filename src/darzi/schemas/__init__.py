@@ -13,7 +13,17 @@ RULES = "rules.schema.json"
 SELECTION = "selection.schema.json"
 ANSWERS = "answers.schema.json"
 REQUIREMENTS = "requirements.schema.json"
-NAMES = (MASTER, RULES, SELECTION, ANSWERS, REQUIREMENTS)
+TAILORED_SOURCES = "tailored_sources.schema.json"
+EDITORIAL_PLAN = "editorial_plan.schema.json"
+NAMES = (
+    MASTER,
+    RULES,
+    SELECTION,
+    ANSWERS,
+    REQUIREMENTS,
+    TAILORED_SOURCES,
+    EDITORIAL_PLAN,
+)
 
 
 def load_schema(name: str) -> dict[str, Any]:

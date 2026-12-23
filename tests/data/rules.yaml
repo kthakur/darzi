@@ -162,7 +162,7 @@ exclude_from:
 same_shape:
   id: R-12
   severity: error
-  reason: The same entries and the same bullet count as the base.
+  reason: No entry and no bullet that the base does not have. Each must-include item stays.
 
 numbers_and_names:
   id: R-13
@@ -219,3 +219,8 @@ cover_letter_claims:
   severity: error
   reason: The letter names only public facts or words from the job post.
   allowed_words: []
+
+plan_omit:
+  id: R-23
+  severity: error
+  reason: An item that the editorial plan omits does not appear.

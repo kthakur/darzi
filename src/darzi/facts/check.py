@@ -1,8 +1,10 @@
 """`facts check`: check a tailored resume and cover letter against rules.yaml.
 
 This module has the text rules (R-1 to R-7); check_structure.py has the rules
-that compare entries with the base and master.yaml, and check_provenance.py and
-check_meta.py have the others. The checker reads the run folder and writes only
+that compare entries with the base and master.yaml, and check_provenance.py,
+check_meta.py and check_editorial.py have the others. For the must-include
+list, the checker also reads the selection of the run and its approval. The
+checker reads the run folder and writes only
 `check.json` (through the CLI). Severities come from rules.yaml.
 """
 
@@ -13,15 +15,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
+from darzi.facts.check_editorial import (
+    map_findings,
+    must_include_findings,
+    r23_plan_omit,
+)
 from darzi.facts.check_meta import r16_unverified, r17_open_questions, r18_pages
 from darzi.facts.check_provenance import provenance_rules
 from darzi.facts.check_structure import STRUCTURE_RULES, build_context
 from darzi.facts.patterns import find_regex, find_terms, term_regex
-from darzi.facts.repo import InputError
+from darzi.facts.repo import InputError, read_yaml
 from darzi.facts.validate import Finding
 from darzi.paths import is_dir, is_file
+from darzi.schemas import EDITORIAL_PLAN, TAILORED_SOURCES, load_schema
 
 TAILORED = "tailored.json"
+SOURCES = "tailored.sources.json"
+PLAN = "editorial_plan.yaml"
 COVER_LETTER = "cover_letter.md"
 BASE = "base.json"
 BASE_MAP = "base.map.json"
@@ -66,10 +78,19 @@ class RunFiles:
     the_map: dict[str, Any]
     job: str | None = None
     manifest: dict[str, Any] | None = None
+    # The optional run files tailored.sources.json and editorial_plan.yaml.
+    sources: dict[str, Any] | None = None
+    plan: dict[str, Any] | None = None
+    # The run folder. `check()` finds the selection of the map from it (R-12).
+    folder: Path | None = None
 
 
 def load_run(run: Path) -> RunFiles:
-    """Read tailored.json, base.json, base.map.json and cover_letter.md (optional)."""
+    """Read tailored.json, base.json, base.map.json and cover_letter.md (optional).
+
+    Also read the optional files tailored.sources.json and editorial_plan.yaml.
+    Raises InputError when one of them is not valid against its schema.
+    """
     if not is_dir(run):
         raise InputError(f"{run} is not a folder. Pass a run folder.")
     tailored = _resume(run / TAILORED, "Copy base.json to tailored.json first.")
@@ -84,7 +105,32 @@ def load_run(run: Path) -> RunFiles:
     job = job_path.read_text(encoding="utf-8") if is_file(job_path) else None
     manifest_path = run / MANIFEST
     manifest = _json(manifest_path, "") if is_file(manifest_path) else None
-    return RunFiles(tailored, letter, base, the_map, job, manifest)
+    sources_path, plan_path = run / SOURCES, run / PLAN
+    sources: Any = None
+    if is_file(sources_path):
+        sources = _json(sources_path, "")
+        _require_valid(sources_path, sources, TAILORED_SOURCES)
+    plan: Any = None
+    if is_file(plan_path):
+        # An empty file is a plan with no keys.
+        plan = read_yaml(plan_path, "") or {}
+        _require_valid(plan_path, plan, EDITORIAL_PLAN)
+    return RunFiles(tailored, letter, base, the_map, job, manifest, sources, plan, run)
+
+
+def _require_valid(path: Path, data: Any, schema: str) -> None:
+    """Raise InputError when `data` of the run file `path` is not valid."""
+    errors = sorted(
+        Draft202012Validator(load_schema(schema)).iter_errors(data),
+        key=lambda e: list(e.absolute_path),
+    )
+    if errors:
+        first = errors[0]
+        where = ".".join(str(p) for p in first.absolute_path) or "(top level)"
+        raise InputError(
+            f"{path} is not valid: {where}: {first.message}. "
+            f"Correct the file to match {schema}."
+        )
 
 
 def _json(path: Path, fix: str) -> Any:
@@ -136,6 +182,7 @@ RULE_KEYS: dict[str, tuple[str, ...]] = {
     "provenance": (),
     "tech_terms": ("terms",),
     "cover_letter_claims": (),
+    "plan_omit": (),
 }
 # Keys inside a value of an entry: (entry, value, keys, the value is a list).
 NESTED_KEYS: tuple[tuple[str, str, tuple[str, ...], bool], ...] = (
@@ -296,6 +343,9 @@ def require_keys(rules: Any, the_map: dict[str, Any]) -> None:
                 raise InputError(
                     f"{BASE_MAP}: entries[{i}] has no key {key}. {MAP_FIX}"
                 )
+    # A map from before the key existed does not have it (docs/SPEC.md section 6).
+    if "must_include" in the_map and not _texts(the_map["must_include"]):
+        raise InputError(f"{BASE_MAP}: must_include is not a list of text. {MAP_FIX}")
 
 
 def texts(resume: dict[str, Any], letter: str | None) -> Iterator[Text]:
@@ -672,9 +722,12 @@ def check(
     require_keys(rules, run.the_map)
     items = list(texts(run.tailored, run.letter))
     findings = [f for rule in RULES for f in rule(items, rules, master)]
-    ctx = build_context(run.tailored, run.base, run.the_map, rules, master)
+    ctx = build_context(run.tailored, run.base, run.the_map, rules, master, run.sources)
     findings += [f for rule in STRUCTURE_RULES for f in rule(ctx)]
+    findings += must_include_findings(ctx)
+    findings += map_findings(run.the_map, run.folder, rules)
     findings += provenance_rules(ctx, run.letter, run.job)
+    findings += r23_plan_omit(ctx, run.plan)
     findings += r16_unverified(ctx)
     findings += r17_open_questions(ctx, questions or {})
     findings += r18_pages(ctx, run.manifest)

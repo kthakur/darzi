@@ -185,4 +185,18 @@ def check_selection(
     ids = [p["id"] for p in selection["work"] + selection["projects"]]
     for dup in {i for i in ids if ids.count(i) > 1}:
         findings.append(_f(dup, "Entry is listed twice."))
+
+    selected = set(ids) | set(selection["education"])
+    for pick in selection["work"] + selection["projects"]:
+        selected |= set(pick["bullets"])
+    for item in selection.get("must_include") or []:
+        if item not in selected:
+            findings.append(
+                _f(
+                    "must_include",
+                    f"{item} is not an entry, an education entry or a bullet "
+                    "of this selection. Add it to the selection, or remove it "
+                    "from must_include.",
+                )
+            )
     return findings

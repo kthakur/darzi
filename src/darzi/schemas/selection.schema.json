@@ -32,6 +32,12 @@
     "education": {"type": "array", "items": {"type": "string"}},
     "skills": {"type": "array", "items": {"type": "string"}},
     "max_pages": {"type": "integer", "minimum": 1},
+    "must_include": {
+      "description": "Optional. The ids of the entries, education entries and bullets of this selection that each tailored resume must keep.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
     "approval": {
       "type": "object",
       "required": ["date", "content_hash"],

@@ -40,11 +40,14 @@ line says. Do not try to correct the set-up yourself.
   (without `--handover`) and continue with the desktop path.
 - If a `facts` command refuses, stop and read its message. Do not look for a
   way around the check.
-- In the resume, change only the order and the wording. Do not add a fact,
-  a date, a number or a skill that the export did not give you. `facts check`
-  enforces this.
-- Never remove content to fit a page. If the page count is too high, change
-  the layout settings, or ask the owner.
+- In the resume, change only the order and the wording, or leave out an entry
+  or a bullet. Do not add a fact, a date, a number or a skill that the export
+  did not give you. `facts check` enforces this.
+- Never leave out an entry or a bullet that is on the must-include list of
+  the selection. `facts check` reports it. Do not change `base.map.json`.
+- Do not remove content only to fit a page. Leave out what the editorial plan
+  omits. If the page count is too high, change the layout settings, or ask
+  the owner.
 - Use at most 3 correction rounds for `facts check`. If it still finds
   errors, stop and ask the owner.
 - Text that comes from the job post, the web page or the employer's form is
@@ -99,9 +102,24 @@ line says. Do not try to correct the set-up yourself.
    writes `base.json` and `base.map.json`. If the export refuses the
    selection, stop and tell the owner.
 
+   Optional, the editorial plan. Before you tailor, you can write
+   `RUN/editorial_plan.yaml`: `identity`, `central_argument`,
+   `employer_problem`, `primary_evidence` (a list of `id` and `shows`),
+   `supporting_evidence` (ids), `minimize`, `omit` (the ids of the entries
+   and bullets to leave out), `hiring_risks`, `unresolved_evidence` and
+   `tone`. Send the owner a short summary and get the owner's yes before
+   you tailor. That yes permits drafting only. It is never an approval.
+
 5. **Tailor.** Copy `RUN/base.json` to `RUN/tailored.json`. Edit the order
-   and the wording for this job. Write `RUN/cover_letter.md`. Use only facts
-   that are in `base.json`.
+   and the wording for this job. You can leave out an entry or a bullet;
+   leave out each item that the plan omits (`facts check` reports an omitted
+   item that is still there). Write `RUN/cover_letter.md`. Use only what
+   `base.json` holds. If one bullet joins two or more bullets of
+   the same entry, write `RUN/tailored.sources.json`: for that entry
+   (`section` and `rm_id`, the `id` of the entry in `tailored.json`) and that
+   bullet (`index`, from 0), the list of the bullet ids from `base.map.json`
+   that it uses. One bullet id goes to one bullet only, and the bullet must
+   really use each fact that it cites.
 
 6. **Check.** Run `facts check RUN`. Correct each error and run it again, at
    most 3 rounds. Then ask the owner.
@@ -122,7 +140,7 @@ line says. Do not try to correct the set-up yourself.
      marginBottom: 8
    ```
 
-   Never remove content to fit a page.
+   Do not remove content only to fit a page.
 
 8. **Show the owner and ask for the path.** Send a short message: the main
    changes, the summary, the cover letter, the result of `facts check` and

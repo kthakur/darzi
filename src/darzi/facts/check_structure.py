@@ -1,7 +1,7 @@
 """Structure rules for `facts check`.
 
 R-8 titles, R-9 employer of record, R-10 dates and not-working periods, R-11
-exclude_from, R-12 same shape as the base, R-14 never a company or a salaried job,
+exclude_from, R-12 subset of the base, R-14 never a company or a salaried job,
 R-15 unpaid projects, R-19 skills.
 
 Each tailored entry is paired with its base entry by section and Resume Matcher id
@@ -58,6 +58,7 @@ class Context:
     rules: dict[str, Any]
     master: dict[str, Any]
     pairs: tuple[Pair, ...]
+    sources: dict[str, Any] | None = None  # tailored.sources.json, if the run has it
 
 
 def build_context(
@@ -66,8 +67,12 @@ def build_context(
     the_map: dict[str, Any],
     rules: dict[str, Any],
     master: dict[str, Any],
+    sources: dict[str, Any] | None = None,
 ) -> Context:
-    """Pair every tailored and base entry and attach its master entry."""
+    """Pair every tailored and base entry and attach its master entry.
+
+    `sources` is the content of `tailored.sources.json`, when the run has it.
+    """
     by_id: dict[str, tuple[str, dict[str, Any]]] = {}
     for kind in ("roles", "projects", "education"):
         for entry in master.get(kind) or []:
@@ -100,7 +105,7 @@ def build_context(
                     tuple(link.get("bullets") or []),
                 )
             )
-    return Context(resume, base, the_map, rules, master, tuple(pairs))
+    return Context(resume, base, the_map, rules, master, tuple(pairs), sources)
 
 
 def _f(rule: dict[str, Any], where: str, message: str, text: str = "") -> Finding:
@@ -360,11 +365,17 @@ def r11_exclude(ctx: Context) -> list[Finding]:
     return findings
 
 
-# --- R-12 same shape ----------------------------------------------------------------
+# --- R-12 subset of the base --------------------------------------------------------
 
 
 def r12_shape(ctx: Context) -> list[Finding]:
-    """R-12: same entries and same bullet count as the base; no added rows."""
+    """R-12: no entry and no bullet that the base does not have.
+
+    An entry that is not in the base is an error, and so is an entry with more
+    bullets than its base entry. A base entry that is absent, and an entry with
+    fewer bullets than the base, are not errors here: check_editorial.py reports
+    them when the item is on the must-include list of the selection.
+    """
     rule = ctx.rules["same_shape"]
     findings: list[Finding] = []
     for p in ctx.pairs:
@@ -377,25 +388,16 @@ def r12_shape(ctx: Context) -> list[Finding]:
                     _label(p.tailored),
                 )
             )
-        elif p.base is not None and p.tailored is None:
-            findings.append(
-                _f(
-                    rule,
-                    p.location,
-                    "Base entry is missing. Put it back.",
-                    _label(p.base),
-                )
-            )
         elif p.base is not None and p.tailored is not None:
-            want = len(p.base.get("description") or [])
+            most = len(p.base.get("description") or [])
             got = len(p.tailored.get("description") or [])
-            if want != got and p.section != "education":
+            if got > most and p.section != "education":
                 findings.append(
                     _f(
                         rule,
                         f"{p.location}.description",
-                        f"{got} bullets; the base has {want}. Reword and reorder "
-                        "only; never add or drop a bullet.",
+                        f"{got} bullets; the base has {most}. Never add a bullet. "
+                        "Remove the added bullet.",
                         _label(p.tailored),
                     )
                 )

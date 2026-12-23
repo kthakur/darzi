@@ -163,6 +163,8 @@ def build_base(
         "skills": list(selection["skills"]),
         "max_pages": selection["max_pages"],
         "summary_basis": list(selection.get("summary_basis") or []),
+        # `facts check` compares this list with the approved selection (R-12).
+        "must_include": list(selection.get("must_include") or []),
     }
     return base, base_map
 

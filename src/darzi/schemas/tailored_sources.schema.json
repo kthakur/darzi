@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tailored_sources.schema.json",
+  "title": "applications/<run>/tailored.sources.json",
+  "description": "Optional. For a bullet of tailored.json that uses more than one fact: the bullet ids that it uses. Holds ids only, never fact text.",
+  "type": "object",
+  "required": ["schema_version", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["section", "rm_id", "bullets"],
+        "additionalProperties": false,
+        "properties": {
+          "section": {
+            "description": "The section of the entry in tailored.json.",
+            "enum": ["workExperience", "personalProjects", "education"]
+          },
+          "rm_id": {
+            "description": "The id of the entry in tailored.json."
+          },
+          "bullets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["index", "sources"],
+              "additionalProperties": false,
+              "properties": {
+                "index": {
+                  "description": "The position of the bullet in the description of the entry, from 0.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sources": {
+                  "description": "The bullet ids of the same entry that the bullet uses.",
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {"type": "string", "minLength": 1}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

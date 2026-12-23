@@ -135,6 +135,7 @@
     "max_pages": 1,
     "summary_basis": [
       "acme-research"
-    ]
+    ],
+    "must_include": []
   }
 }

@@ -43,7 +43,12 @@ def exported(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     )
 
 
-BASE, BASE_MAP = exported(UX)
+BASE, FULL_MAP = exported(UX)
+# The map in the form from before `must_include`. With this map, `check()` does
+# not compare the map with the selection file, so a test of one rule needs no
+# signed data root. tests/test_leaving_out.py tests the comparison with the map
+# as `facts export` writes it, in a signed temporary data root.
+BASE_MAP: dict[str, Any] = {k: v for k, v in FULL_MAP.items() if k != "must_include"}
 
 
 def tailored() -> dict[str, Any]:
@@ -62,6 +67,8 @@ def findings(
     rules: dict[str, Any] | None = None,
     questions: dict[str, list[str]] | None = None,
     manifest: dict[str, Any] | None = None,
+    sources: dict[str, Any] | None = None,
+    plan: dict[str, Any] | None = None,
 ) -> list[Finding]:
     """Run `check()` on a resume with the synthetic base, map, facts and rules."""
     run = RunFiles(
@@ -71,6 +78,8 @@ def findings(
         BASE_MAP if the_map is None else the_map,
         job,
         manifest,
+        sources,
+        plan,
     )
     return check(
         run,

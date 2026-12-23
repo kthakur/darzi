@@ -94,6 +94,7 @@ def selection_text(selection: dict[str, Any], master: dict[str, Any]) -> str:
         f"Headline: {selection['headline']}",
         "",
     ]
+    lines += _must_include_lines(selection, master) + [""]
     for section in ("projects", "work"):
         lines.append(section.upper())
         for pick in selection[section]:
@@ -118,6 +119,40 @@ def selection_text(selection: dict[str, Any], master: dict[str, Any]) -> str:
         lines.append(f"- {edu['credential']} | {school}")
     lines += ["", "SKILLS", ", ".join(selection["skills"])]
     return safe("\n".join(lines))
+
+
+def _must_include_lines(selection: dict[str, Any], master: dict[str, Any]) -> list[str]:
+    """Return the review lines of the must-include list of a selection.
+
+    The hash of the selection covers the list, so the review shows it, also
+    when it is empty (docs/SPEC.md sections 7 and 10).
+    """
+    lines = ["MUST INCLUDE (a resume of this type cannot leave these out)"]
+    entries = {e["id"]: e for e in master["roles"] + master["projects"]}
+    education = {e["id"]: e for e in master["education"]}
+    bullets = {
+        b["id"]: (b, e) for e in entries.values() for b in e.get("bullets") or []
+    }
+    for fact_id in selection.get("must_include") or []:
+        if fact_id in entries:
+            lines.append(f"- entry: {_entry_name(entries[fact_id])}")
+        elif fact_id in education:
+            edu = education[fact_id]
+            school = edu.get("display_institution") or edu["institution"]
+            lines.append(f"- education: {edu['credential']} | {school}")
+        elif fact_id in bullets:
+            bullet, entry = bullets[fact_id]
+            text = " ".join(str(bullet["text"]).split())
+            lines.append(f"- bullet: {text} ({_entry_name(entry)})")
+        else:
+            lines.append(f"- unknown id: {fact_id}")
+    if len(lines) == 1:
+        lines.append("(nothing: each entry and each bullet can be left out)")
+    return lines
+
+
+def _entry_name(entry: dict[str, Any]) -> str:
+    return f"{entry['title']} | {entry.get('display_org') or entry['org']}"
 
 
 # --- Run ----------------------------------------------------------------------
