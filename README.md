@@ -55,10 +55,10 @@ at or above the current folder that has `master.yaml`, or `--repo PATH`.
 | `allowed_signers` | Your public approval key | You |
 
 The data root installs darzi from this repo at a release tag, for example
-`v0.6.0` (`<owner>` is the account that holds this repo):
+`v0.7.0` (`<owner>` is the account that holds this repo):
 
 ```sh
-uv add "darzi @ git+https://github.com/<owner>/darzi@v0.6.0"
+uv add "darzi @ git+https://github.com/<owner>/darzi@v0.7.0"
 ```
 
 After a new tag, change the tag in the `pyproject.toml` of the data root.
