@@ -24,6 +24,8 @@ MUST_INCLUDE = "must_include"
 APPLICATIONS = "applications"
 SELECTIONS = "selections"
 EXPORT_AGAIN = "Run facts export again."
+# Section of the map -> key of the selection that holds its entries.
+SECTION_KEYS = {"workExperience": "work", "personalProjects": "projects"}
 # The form of `selection` in base.map.json: one file of selections/. On Windows
 # `facts export` writes the path with a backslash.
 SELECTION_NAME = re.compile(r"selections[/\\]([^/\\]+\.yaml)")
@@ -136,15 +138,14 @@ def _selection_path(folder: Path | None, name: Any) -> tuple[Path, Path] | str:
 def map_findings(
     the_map: dict[str, Any], folder: Path | None, rules: dict[str, Any]
 ) -> list[Finding]:
-    """R-12: the must-include list of the map is that of the approved selection.
+    """R-12: the map agrees with the approved selection that it names.
 
-    `base.map.json` has no signature, so a changed list is found here: the
-    selection file that the map names must have a valid approval and the same
-    list (the order does not count). A map without the key is a map from before
-    the key existed: it has no list, and this function compares nothing.
+    `base.map.json` has no signature, so a changed map is found here, for each
+    run. The selection file that the map names must have a valid approval, the
+    same `type` and the same must-include list (the order does not count), and
+    it must hold each entry and each bullet of the map. A map without the key
+    `must_include` has an empty list: the key cannot switch the comparison off.
     """
-    if MUST_INCLUDE not in the_map:
-        return []
     rule = rules["same_shape"]
 
     def problem(what: str, fix: str = EXPORT_AGAIN) -> list[Finding]:
@@ -169,18 +170,51 @@ def map_findings(
             f"{path} has no valid approval ({verdict.reason})",
             f"The owner runs: facts approve {path}",
         )
+    problems: list[str] = []
+    if the_map.get("type") != selection.get("type"):
+        problems.append(
+            f"The map has the type {the_map.get('type')!r}, which is not the "
+            f"type of {path}."
+        )
+    strangers = _strangers(the_map, selection)
+    if strangers:
+        problems.append(
+            f"The map holds {', '.join(strangers)}, which {path} does not hold "
+            "in the same place."
+        )
     if sorted(_texts(selection.get(MUST_INCLUDE))) != sorted(
         _texts(the_map.get(MUST_INCLUDE))
     ):
-        return [
-            _f(
-                rule,
-                BASE_MAP,
-                f"The must-include list of the map is not the list of {path}. "
-                f"{EXPORT_AGAIN}",
-            )
-        ]
-    return []
+        problems.append(f"The must-include list of the map is not the list of {path}.")
+    if not problems:
+        return []
+    return [_f(rule, BASE_MAP, f"{' '.join(problems)} {EXPORT_AGAIN}")]
+
+
+def _strangers(the_map: dict[str, Any], selection: dict[str, Any]) -> list[str]:
+    """Return each entry id and bullet id of the map that the selection lacks.
+
+    An entry counts only in its own section, and a bullet only in its own entry.
+    """
+    held: dict[tuple[str, str], set[str]] = {}
+    for section, key in SECTION_KEYS.items():
+        picks: Any = selection.get(key) or []
+        for pick in picks:
+            if isinstance(pick, dict):
+                one: Any = pick
+                held[(section, str(one.get("id")))] = set(_texts(one.get("bullets")))
+    for edu_id in _texts(selection.get("education")):
+        held[("education", edu_id)] = set()
+    strangers: list[str] = []
+    entries: Any = the_map.get("entries") or []
+    for entry in entries:
+        place = (str(entry.get("section")), str(entry.get("id")))
+        if place not in held:
+            strangers.append(place[1])
+            continue
+        bullets: Any = entry.get("bullets") or []
+        strangers += [str(b) for b in bullets if b not in held[place]]
+    return strangers
 
 
 # --- R-23: the omit list of the editorial plan ----------------------------------------

@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from darzi.cli import main
-from darzi.facts.check import check, load_run
+from darzi.facts.check import RunFiles, check, load_run
 from darzi.facts.repo import load_master, load_rules
 from darzi.facts.selection import check_selection, load_selection, selection_hash
 from darzi.runs.approve import selection_text
@@ -33,13 +33,16 @@ from darzi.schemas import (
 from .cases import case_09_remove_bullet, case_10_remove_role
 from .checking import (
     ACME,
+    BASE,
     FULL_MAP,
     GLOBEX,
     MASTER,
+    OLD_MAP,
     RULES,
     UX,
     findings,
     found,
+    run_folder,
     tailored,
     write_run,
 )
@@ -251,8 +254,19 @@ def test_a_run_outside_a_data_root_fails(tmp_path: Path, base: Resume) -> None:
     assert errors == [("R-12", "base.map.json")]
 
 
-def test_a_new_map_with_no_run_folder_fails(base: Resume) -> None:
-    assert found(base, the_map=FULL_MAP) == [("R-12", "base.map.json")]
+@pytest.mark.parametrize("the_map", [FULL_MAP, OLD_MAP])
+def test_a_map_with_no_run_folder_fails(base: Resume, the_map: dict[str, Any]) -> None:
+    run = RunFiles(base, None, BASE, the_map)
+    result = check(run, RULES, MASTER, {})
+    errors = [(f.rule, f.location) for f in result if f.severity == "error"]
+    assert errors == [("R-12", "base.map.json")]
+
+
+def test_an_old_map_outside_a_data_root_fails(tmp_path: Path, base: Resume) -> None:
+    run = write_run(tmp_path / "run", base, the_map=OLD_MAP)
+    result = check(load_run(run), RULES, MASTER, {})
+    errors = [(f.rule, f.location) for f in result if f.severity == "error"]
+    assert errors == [("R-12", "base.map.json")]
 
 
 def test_an_old_map_without_the_key_still_checks(tmp_path: Path) -> None:
@@ -265,12 +279,150 @@ def test_an_old_map_without_the_key_still_checks(tmp_path: Path) -> None:
     assert main(["check", str(run), "--repo", str(root)]) == 0
 
 
+def test_a_map_with_the_key_deleted_fails_when_the_selection_has_a_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """To delete the key does not switch the check off."""
+    root = _root(tmp_path, ["globex"])
+    run = _run(root, case_10_remove_role)
+    the_map = _map(run)
+    del the_map["must_include"]
+    _write_map(run, the_map)
+    assert _errors(root, run) == [("R-12", "base.map.json")]
+    assert main(["check", str(run), "--repo", str(root)]) == 1
+    assert "The must-include list of the map is not the list of" in (
+        capsys.readouterr().out
+    )
+
+
+def test_an_old_map_of_a_selection_with_no_valid_approval_fails(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path)
+    run = _run(root)
+    the_map = _map(run)
+    del the_map["must_include"]
+    _write_map(run, the_map)
+    _add_key(_ux(root), 'must_include: ["globex"]')
+    assert _errors(root, run) == [("R-12", "base.map.json")]
+
+
+def _other(root: Path, text: str | None = None) -> str:
+    """Approve a second selection in `root`; return its name for the map."""
+    path = root / "selections" / "corporate-tech.yaml"
+    if text is not None:
+        path = root / "selections" / "ux-full.yaml"
+        path.write_text(text, encoding="utf-8")
+    assert approve(root, path) == 0
+    return f"selections/{path.name}"
+
+
+def test_a_map_that_names_another_selection_fails(tmp_path: Path) -> None:
+    """Another approved selection with an empty list does not switch it off."""
+    root = _root(tmp_path, ["globex"])
+    run = _run(root, case_10_remove_role)
+    the_map = _map(run)
+    the_map["selection"] = _other(root)
+    the_map["type"] = "corporate-tech"
+    the_map["must_include"] = []
+    _write_map(run, the_map)
+    result = check(load_run(run), load_rules(root), load_master(root), {})
+    errors = [f for f in result if f.location == "base.map.json"]
+    assert [(f.rule, f.severity) for f in errors] == [("R-12", "error")]
+    message = errors[0].message
+    for held in ("acme-design-system", "globex-support", "freelance-design"):
+        assert held in message
+    for held in ("plant-app", "example-state-hci"):
+        assert held in message
+    assert "acme-checkout" not in message
+
+
+def test_a_map_with_the_type_of_another_selection_fails(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    run = _run(root)
+    the_map = _map(run)
+    the_map["type"] = "corporate-tech"
+    _write_map(run, the_map)
+    assert ("R-12", "base.map.json") in _errors(root, run)
+
+
+def test_a_map_can_name_a_selection_that_holds_each_of_its_ids(
+    tmp_path: Path,
+) -> None:
+    """The resume is then a correct resume of that selection."""
+    root = _root(tmp_path, ["globex"])
+    run = _run(root)
+    text = UX.read_text(encoding="utf-8").replace("type: ux", "type: ux-full")
+    the_map = _map(run)
+    the_map["selection"] = _other(root, text)
+    the_map["type"] = "ux-full"
+    the_map["must_include"] = []
+    _write_map(run, the_map)
+    assert _errors(root, run) == []
+
+
+def _reapprove(root: Path, old: str, new: str) -> None:
+    text = _ux(root).read_text(encoding="utf-8")
+    assert old in text
+    _ux(root).write_text(text.replace(old, new), encoding="utf-8")
+    assert approve(root, _ux(root)) == 0
+
+
+def test_a_bullet_that_the_selection_lost_fails(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    run = _run(root)
+    _reapprove(root, "[globex-portal, globex-support]", "[globex-portal]")
+    assert _errors(root, run) == [("R-12", "base.map.json")]
+
+
+def test_an_entry_that_the_selection_lost_fails(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    run = _run(root)
+    _reapprove(
+        root, "[example-u-ba, example-state-hci]\nskills", "[example-u-ba]\nskills"
+    )
+    assert _errors(root, run) == [("R-12", "base.map.json")]
+
+
+def test_an_entry_in_another_section_of_the_map_fails(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    run = _run(root)
+    the_map = _map(run)
+    entry = next(e for e in the_map["entries"] if e["id"] == "plant-app")
+    held = copy.deepcopy(the_map)
+    entry["section"] = "workExperience"
+    entry["rm_id"] = 5
+    _write_map(run, the_map)
+    errors = _errors(root, run)
+    assert ("R-12", "base.map.json") in errors
+    _write_map(run, held)
+    assert _errors(root, run) == []
+
+
+def test_a_selection_that_gains_an_entry_does_not_stop_a_run(tmp_path: Path) -> None:
+    """There is no hash: the map of the run holds less than the selection."""
+    root = _root(tmp_path)
+    run = _run(root)
+    the_map = _map(run)
+    assert any(e["id"] == "vandelay" for e in the_map["entries"])
+    the_map["entries"] = [e for e in the_map["entries"] if e["id"] != "vandelay"]
+    _write_map(run, the_map)
+    base = json.loads((run / "base.json").read_text(encoding="utf-8"))
+    resume = json.loads((run / "tailored.json").read_text(encoding="utf-8"))
+    for data, name in ((base, "base.json"), (resume, "tailored.json")):
+        data["workExperience"] = [
+            e for e in data["workExperience"] if "Vandelay" not in e["company"]
+        ]
+        (run / name).write_text(json.dumps(data), encoding="utf-8")
+    assert _errors(root, run) == []
+
+
 @pytest.mark.parametrize("value", ["globex", [5], {"id": "globex"}, None])
 def test_a_list_of_another_kind_is_invalid_input(
     tmp_path: Path, base: Resume, value: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
     the_map = {**FULL_MAP, "must_include": value}
-    run = write_run(tmp_path / "run", base, the_map=the_map)
+    run = write_run(run_folder(), base, the_map=the_map)
     assert main(["check", str(run), "--repo", str(DATA)]) == 2
     assert "base.map.json: must_include is not a list of text" in (
         capsys.readouterr().err
@@ -550,7 +702,7 @@ def test_the_sources_file_is_read_from_the_run_folder(
 ) -> None:
     old = _acme(base)
     base["workExperience"][ACME]["description"] = [JOINED, old[1]]
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     assert main(["check", str(run), "--repo", str(DATA)]) == 1
     sources = _sources(0, ["acme-checkout", "acme-research"])
     (run / "tailored.sources.json").write_text(json.dumps(sources), encoding="utf-8")
@@ -572,7 +724,7 @@ def test_the_sources_file_is_read_from_the_run_folder(
 def test_a_sources_file_that_is_not_valid_is_invalid_input(
     tmp_path: Path, base: Resume, text: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     (run / "tailored.sources.json").write_text(text, encoding="utf-8")
     assert main(["check", str(run), "--repo", str(DATA)]) == 2
     assert "tailored.sources.json" in capsys.readouterr().err
@@ -652,7 +804,7 @@ def test_the_full_plan_is_valid_and_only_omit_is_read(
 ) -> None:
     del base["workExperience"][3]
     base["workExperience"][GLOBEX]["description"].pop()
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     (run / "editorial_plan.yaml").write_text(yaml.safe_dump(PLAN), encoding="utf-8")
     assert main(["check", str(run), "--repo", str(DATA)]) == 0
     assert load_run(run).plan == PLAN
@@ -661,7 +813,7 @@ def test_the_full_plan_is_valid_and_only_omit_is_read(
 def test_the_cli_reports_r23(
     tmp_path: Path, base: Resume, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     (run / "editorial_plan.yaml").write_text(yaml.safe_dump(PLAN), encoding="utf-8")
     assert main(["check", str(run), "--repo", str(DATA)]) == 1
     out = capsys.readouterr().out
@@ -683,7 +835,7 @@ def test_the_cli_reports_r23(
 def test_a_plan_that_is_not_valid_is_invalid_input(
     tmp_path: Path, base: Resume, text: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     (run / "editorial_plan.yaml").write_text(text, encoding="utf-8")
     assert main(["check", str(run), "--repo", str(DATA)]) == 2
     assert "editorial_plan.yaml" in capsys.readouterr().err
@@ -693,7 +845,7 @@ def test_a_plan_that_is_not_valid_is_invalid_input(
 def test_an_empty_plan_file_is_a_plan_with_no_keys(
     tmp_path: Path, base: Resume
 ) -> None:
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     (run / "editorial_plan.yaml").write_text("", encoding="utf-8")
     assert main(["check", str(run), "--repo", str(DATA)]) == 0
 
@@ -713,6 +865,6 @@ def test_rules_yaml_needs_plan_omit(
     rules = yaml.safe_load((root / "rules.yaml").read_text(encoding="utf-8"))
     del rules["plan_omit"]
     (root / "rules.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     assert main(["check", str(run), "--repo", str(root)]) == 2
     assert "rules.yaml has no entry plan_omit." in capsys.readouterr().err

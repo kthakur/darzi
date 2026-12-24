@@ -10,8 +10,12 @@ indexes:
 - additional.technicalSkills: Figma, User research, React, Swift.
 """
 
+import atexit
 import copy
+import itertools
 import json
+import shutil
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +28,7 @@ from darzi.facts.selection import load_selection
 from darzi.facts.validate import Finding
 
 from .conftest import DATA
+from .signing_root import signed_copy
 
 RULES: dict[str, Any] = load_rules(DATA)
 MASTER: dict[str, Any] = load_master(DATA)
@@ -44,11 +49,32 @@ def exported(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 BASE, FULL_MAP = exported(UX)
-# The map in the form from before `must_include`. With this map, `check()` does
-# not compare the map with the selection file, so a test of one rule needs no
-# signed data root. tests/test_leaving_out.py tests the comparison with the map
-# as `facts export` writes it, in a signed temporary data root.
-BASE_MAP: dict[str, Any] = {k: v for k, v in FULL_MAP.items() if k != "must_include"}
+# The map as `facts export` writes it.
+BASE_MAP: dict[str, Any] = FULL_MAP
+# The map in the form from before `must_include`.
+OLD_MAP: dict[str, Any] = {k: v for k, v in FULL_MAP.items() if k != "must_include"}
+
+_signed: list[Path] = []
+_runs = itertools.count(1)
+
+
+def signed_root() -> Path:
+    """Return one signed copy of tests/data, made once for the test session.
+
+    `check()` compares the map of each run with an approved selection (R-12).
+    The copy has a key that the test makes and both selections approved. Do
+    not change its files: a test that changes a data root makes its own.
+    """
+    if not _signed:
+        folder = Path(tempfile.mkdtemp(prefix="darzi-test-root-"))
+        atexit.register(shutil.rmtree, folder, ignore_errors=True)
+        _signed.append(signed_copy(folder))
+    return _signed[0]
+
+
+def run_folder(name: str = "run") -> Path:
+    """Return a new path `applications/<run>` in the signed root (not made)."""
+    return signed_root() / "applications" / f"{name}-{next(_runs)}"
 
 
 def tailored() -> dict[str, Any]:
@@ -80,6 +106,7 @@ def findings(
         manifest,
         sources,
         plan,
+        run_folder(),
     )
     return check(
         run,

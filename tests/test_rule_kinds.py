@@ -21,7 +21,7 @@ from darzi.facts.repo import InputError, load_rules
 from darzi.facts.rules import validate_rules
 from darzi.schemas import RULES, load_schema
 
-from .checking import tailored, write_run
+from .checking import run_folder, tailored, write_run
 from .conftest import DATA
 from .test_fit import JOB, RUN, good, write
 
@@ -110,7 +110,7 @@ def _write_rules(root: Path, name: str, key: str, value: Any) -> None:
 def _run(command: str, root: Path, tmp_path: Path) -> int:
     repo = ["--repo", str(root)]
     if command == "check RUN":
-        run = write_run(tmp_path / "check-run", tailored())
+        run = write_run(run_folder(), tailored())
         return main(["check", str(run), *repo])
     if command == "check":
         return main(["check", str(root / SELECTION), *repo])

@@ -209,9 +209,9 @@ has `"schema_version"`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid
 input. A `rules.yaml` or a `base.map.json` that lacks a key that a rule of the
 command can read is invalid input: the command tests the keys before it runs the
 rules, prints a short message that names the key, and gives exit code 2.
-The key `must_include` of `base.map.json` is the exception: a map without it
-is a map from before this change, and `facts check` reads it with an empty
-must-include list (section 10). No
+The key `must_include` of `base.map.json` is the exception: `facts check`
+reads a map without it as a map with an empty must-include list, and
+compares that list with the selection (section 10). No
 command sends data outside the machine, except `new-run --url` (one
 fetch) and `doctor` (a release-tag lookup).
 `facts passkey enroll` and the approval server of `facts approve --request`
@@ -239,7 +239,7 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts validate` | Checks `master.yaml` and `rules.yaml` | Port |
 | `facts public [--portfolio]` | Prints the public copy of the facts as JSON. With `--portfolio`, leaves out each role, project and bullet with `portfolio` in `exclude_from` (section 5). Both refuse (exit code 1) when the scan finds private data in the public copy. | Port, plus `--portfolio` |
 | `facts query --tags a,b [--text t]` | Finds public bullets | Port |
-| `facts check SELECTION` or `RUN` | Runs the rules. For a run, writes `check.json`, reads the optional files `tailored.sources.json` and `editorial_plan.yaml`, and compares the `must_include` list of `base.map.json` with the selection that the map names (section 10). | Port, changed |
+| `facts check SELECTION` or `RUN` | Runs the rules. For a run, writes `check.json`, reads the optional files `tailored.sources.json` and `editorial_plan.yaml`, and compares `base.map.json` with the selection that the map names (section 10). | Port, changed |
 | `facts export SELECTION --run RUN` | Writes `base.json` and `base.map.json`. The map holds the `must_include` list of the selection. Refuses a selection with no valid approval. | Port, changed |
 | `facts new-run --company X --role Y (--job FILE or - or --url URL)` | Makes the run folder. Writes `job.md` first. | Port, plus `--url` |
 | `facts fit RUN` | Reads `requirements.json`, checks it, and writes `fit.json` with the rating (section 14) | New |
@@ -675,15 +675,20 @@ Leaving things out:
   A tailored bullet uses a base bullet when `tailored.sources.json` cites it,
   or when the R-20 pairing pairs them with a similarity at or above the
   threshold.
-- **The map is not signed, so the check compares it.** For a `base.map.json`
-  that holds `must_include`, `facts check` reads the selection file that the
-  map names. The run folder must be `applications/<run>` of a data root, and
-  the name must have the form `selections/<type>.yaml`. R-12 reports each of
-  these: the selection file cannot be read; the selection has no valid
-  approval (`is_approved()`); its `must_include` is not the list in the map
-  (the order does not count). The check does not compare a hash: a change to
-  another part of the selection does not stop a run. A map without the key is
-  from before this change: the list is empty and there is no comparison.
+- **The map is not signed, so the check compares it.** For each run,
+  `facts check` reads the selection file that `base.map.json` names. The run
+  folder must be `applications/<run>` of a data root, and the name must have
+  the form `selections/<type>.yaml`. R-12 reports each of these: the
+  selection file cannot be read; the selection has no valid approval
+  (`is_approved()`); the `type` of the map is not the `type` of the
+  selection; the map holds an entry that the selection does not hold in the
+  same section, or a bullet that the selection does not hold in the same
+  entry; the `must_include` of the selection is not the list in the map (the
+  order does not count). A map without the key `must_include` has an empty
+  list: it passes only when the list of the selection is empty too. The
+  check does not compare a hash: a change to the selection stops a run only
+  when it changes the must-include list, changes `type`, or removes an entry
+  or a bullet that the map holds.
 - **`tailored.sources.json`** (optional) lets one bullet use more than one
   fact of the same entry:
 
