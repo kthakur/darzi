@@ -40,6 +40,7 @@
         "severity": {"enum": ["error", "warning"]},
         "reason": {"type": "string", "minLength": 1},
         "terms": {"$ref": "#/$defs/terms"},
+        "min_source_share": {"type": "number", "minimum": 0, "maximum": 1},
         "regex": {
           "anyOf": [
             {"type": "array", "items": {"type": "string"}},

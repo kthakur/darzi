@@ -406,7 +406,8 @@ def test_exported_base_passes_facts_check(
 ) -> None:
     """The base, copied to tailored.json with no change, has no error."""
     root = signed_copy(tmp_path)
-    run = tmp_path / "run"
+    # In the data root: the check compares the map with the approved selection.
+    run = root / "applications" / "run"
     assert _export(root / "selections" / path.name, run, root) == 0
     shutil.copy(run / "base.json", run / "tailored.json")
     capsys.readouterr()

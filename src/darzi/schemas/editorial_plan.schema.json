@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "editorial_plan.schema.json",
+  "title": "applications/<run>/editorial_plan.yaml",
+  "description": "Optional. The plan for one tailored resume. The checks read only omit. The plan is never an approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "identity": {
+      "description": "Who the resume presents, in one or two sentences.",
+      "type": "string"
+    },
+    "central_argument": {
+      "description": "The one argument that the resume makes for this job.",
+      "type": "string"
+    },
+    "employer_problem": {
+      "description": "The problem of the employer that the job post shows.",
+      "type": "string"
+    },
+    "primary_evidence": {
+      "description": "The facts that carry the argument, and what each one shows.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "shows"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "shows": {"type": "string"}
+        }
+      }
+    },
+    "supporting_evidence": {
+      "description": "The ids of the facts that support the argument.",
+      "$ref": "#/$defs/ids"
+    },
+    "minimize": {
+      "description": "What the resume keeps short.",
+      "type": "string"
+    },
+    "omit": {
+      "description": "The ids of the entries and bullets that the resume leaves out.",
+      "$ref": "#/$defs/ids"
+    },
+    "hiring_risks": {
+      "description": "What can make the employer doubt.",
+      "$ref": "#/$defs/texts"
+    },
+    "unresolved_evidence": {
+      "description": "What the facts do not show yet.",
+      "$ref": "#/$defs/texts"
+    },
+    "tone": {
+      "description": "The tone of the resume and the cover letter.",
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "texts": {"type": "array", "items": {"type": "string"}}
+  }
+}

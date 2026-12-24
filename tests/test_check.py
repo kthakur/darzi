@@ -22,6 +22,7 @@ from .checking import (
     findings,
     found,
     master_with,
+    run_folder,
     tailored,
     write_run,
 )
@@ -515,7 +516,7 @@ def _check(run: Path, *extra: str, repo: Path = DATA) -> int:
 
 
 def test_cli_pass_writes_check_json(tmp_path: Path, base: dict[str, Any]) -> None:
-    run = write_run(tmp_path / "run", base, "I built the design system in Figma.\n")
+    run = write_run(run_folder(), base, "I built the design system in Figma.\n")
     before = (run / "tailored.json").read_bytes()
     assert _check(run) == 0
     report = json.loads((run / "check.json").read_text(encoding="utf-8"))
@@ -529,7 +530,7 @@ def test_cli_errors_exit_1(
     tmp_path: Path, base: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     base["summary"] = "Spearheaded design for ten years."
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     assert _check(run) == 1
     out = capsys.readouterr().out
     assert "error R-2 summary:" in out and "error R-3 summary:" in out
@@ -543,7 +544,7 @@ def test_cli_json(
     tmp_path: Path, base: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     base["additional"]["technicalSkills"].append("Sketch")
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     assert _check(run, "--json") == 1
     report = json.loads(capsys.readouterr().out)
     assert report["schema_version"] == 1 and report["command"] == "check"
@@ -562,16 +563,16 @@ def test_cli_json(
 
 
 def test_cli_resume_data_wrapper(tmp_path: Path, base: dict[str, Any]) -> None:
-    run = write_run(tmp_path / "run", {"resume_data": base})
+    run = write_run(run_folder(), {"resume_data": base})
     assert _check(run) == 0
 
 
 def test_cli_reads_job_and_letter(tmp_path: Path, base: dict[str, Any]) -> None:
     letter = "I want to join the Payments team.\n"
-    run = write_run(tmp_path / "run", base, letter)
+    run = write_run(run_folder(), base, letter)
     assert _check(run) == 1  # R-22: no job.md
     shutil.rmtree(run)
-    run = write_run(tmp_path / "run", base, letter, job="Payments team, Springfield.")
+    run = write_run(run_folder(), base, letter, job="Payments team, Springfield.")
     assert _check(run) == 0
 
 
@@ -579,7 +580,7 @@ def test_cli_warning_alone_exit_0(
     tmp_path: Path, base: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     manifest = {"files": [{"path": "out/resume.pdf", "pages": 3}]}
-    run = write_run(tmp_path / "run", base, manifest=manifest)
+    run = write_run(run_folder(), base, manifest=manifest)
     assert _check(run) == 0
     assert "warning R-18 manifest.json: out/resume.pdf:" in capsys.readouterr().out
 
@@ -588,7 +589,7 @@ def test_cli_warning_alone_exit_0(
 def test_cli_invalid_input_exit_2(
     tmp_path: Path, content: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", content)
+    run = write_run(run_folder(), content)
     assert _check(run) == 2
     assert capsys.readouterr().err.startswith("facts check: ")
     assert not (run / "check.json").exists()
@@ -597,7 +598,7 @@ def test_cli_invalid_input_exit_2(
 def test_cli_missing_tailored_exit_2(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", {})
+    run = write_run(run_folder(), {})
     (run / "tailored.json").unlink()
     assert _check(run) == 2
     err = capsys.readouterr().err
@@ -615,7 +616,7 @@ def test_cli_no_folder_exit_2(
 def test_cli_map_with_no_entries_exit_2(
     tmp_path: Path, base: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = write_run(tmp_path / "run", base, the_map={"type": "ux"})
+    run = write_run(run_folder(), base, the_map={"type": "ux"})
     assert _check(run) == 2
     assert "has no entries list" in capsys.readouterr().err
 
@@ -627,7 +628,7 @@ def test_load_run_no_folder(tmp_path: Path) -> None:
 
 def test_load_run_reads_each_file(tmp_path: Path, base: dict[str, Any]) -> None:
     manifest = {"files": []}
-    run = write_run(tmp_path / "run", base, "Letter.", job="Job.", manifest=manifest)
+    run = write_run(run_folder(), base, "Letter.", job="Job.", manifest=manifest)
     files = load_run(run)
     assert files.tailored == base and files.base == BASE
     assert files.the_map == BASE_MAP and files.manifest == manifest
@@ -655,7 +656,7 @@ def test_cli_rules_with_no_coursework_ids_exit_2(
     line = "  coursework_ids: [example-state-hci]\n"
     assert line in text
     rules.write_text(text.replace(line, ""), encoding="utf-8")
-    run = write_run(tmp_path / "run", base)
+    run = write_run(run_folder(), base)
     assert _check(run, repo=data_root) == 2
     captured = capsys.readouterr()
     assert captured.err == (
@@ -672,7 +673,7 @@ def test_cli_map_entry_with_a_missing_key_exit_2(
 ) -> None:
     the_map = copy.deepcopy(BASE_MAP)
     del the_map["entries"][2]["rm_id"]
-    run = write_run(tmp_path / "run", base, the_map=the_map)
+    run = write_run(run_folder(), base, the_map=the_map)
     assert _check(run) == 2
     captured = capsys.readouterr()
     assert captured.err == (

@@ -307,14 +307,25 @@ def test_r12_added_entry(base: dict[str, Any]) -> None:
     assert found(base) == [("R-12", "workExperience[4]")]
 
 
-def test_r12_removed_bullet(base: dict[str, Any]) -> None:
+def test_r12_added_bullet(base: dict[str, Any]) -> None:
+    entry = base["workExperience"][GLOBEX]
+    entry["description"].append(entry["description"][0])
+    assert ("R-12", "workExperience[1].description") in found(base)
+
+
+def test_r12_removed_bullet_passes(base: dict[str, Any]) -> None:
     base["workExperience"][GLOBEX]["description"].pop()
-    assert found(base) == [("R-12", "workExperience[1].description")]
+    assert found(base) == []
 
 
-def test_r12_removed_entry(base: dict[str, Any]) -> None:
+def test_r12_removed_entry_passes(base: dict[str, Any]) -> None:
     del base["personalProjects"][0]
-    assert found(base) == [("R-12", "personalProjects[id=1]")]
+    assert found(base) == []
+
+
+def test_r12_removed_education_entry_passes(base: dict[str, Any]) -> None:
+    del base["education"][0]
+    assert found(base) == []
 
 
 # R-14 never a company, never salaried

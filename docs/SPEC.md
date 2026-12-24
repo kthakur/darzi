@@ -95,7 +95,8 @@ src/darzi/
   runs/        runs.py, signing.py, approve.py, finalize.py, roundtrip.py, form.py, status.py
   render/      port.py, word.py, pages.py, resume_matcher.py
   sourcing/    fetch.py, model.py
-  schemas/     master, rules, selection, answers, requirements (*.schema.json, package data)
+  schemas/     master, rules, selection, answers, requirements, tailored_sources,
+               editorial_plan (*.schema.json, package data)
   workflows/   apply.md
   config.py    reads facts.toml
   (platform)   the one module with the Windows methods (section 15)
@@ -116,7 +117,7 @@ Module map (source file to new file):
 | `repo.py` | `facts/repo.py` | Schemas load from package data, not from the data root. |
 | `validate.py`, `rules.py`, `patterns.py`, `public.py`, `export.py` | `facts/` | None |
 | `selection.py` | `facts/selection.py` | `is_approved()` uses the signed approval (section 7). |
-| `check.py`, `check_meta.py`, `check_provenance.py`, `check_structure.py` | `facts/` | None. Do not change a rule. |
+| `check.py`, `check_meta.py`, `check_provenance.py`, `check_structure.py` | `facts/` | R-12 and R-20 changed and R-23 is new (section 10, "Leaving things out"). Do not change another rule. |
 | `runs.py` | `runs/runs.py` | `run.yaml` has no `resume_matcher` block. `new-run` accepts `--url`. |
 | `approve.py` | `runs/approve.py`, `runs/signing.py` | Signed approval. No write to the selection YAML. Remove `ruamel-yaml`. |
 | `finalize.py` | `runs/finalize.py` | Uses the renderer interface and the round-trip check. |
@@ -138,7 +139,7 @@ folder that has `master.yaml`. Each command also accepts `--repo PATH`.
 | `master.yaml` | The fact database | The owner |
 | `rules.yaml` | The rules as data | The owner |
 | `questions.md` | Open and resolved questions | The owner, the agent |
-| `selections/<type>.yaml` | Fact ids and layout for one job type | The agent drafts, the owner approves |
+| `selections/<type>.yaml` | Fact ids and layout for one job type. The optional key `must_include` lists the ids that each résumé of this type must keep (section 10). | The agent drafts, the owner approves |
 | `selections/<type>.approval.json`, `.sig` | Signed approval of a selection | `facts approve` |
 | `applications/<run>/` | One folder for each application (section 8) | `facts`, the agent |
 | `answers.yaml` | Standard form answers. Not in git. | The owner |
@@ -207,7 +208,10 @@ commands: of these, only `facts evidence search` accepts `--json`. JSON output
 has `"schema_version"`. Exit codes: 0 = no errors, 1 = errors found, 2 = invalid
 input. A `rules.yaml` or a `base.map.json` that lacks a key that a rule of the
 command can read is invalid input: the command tests the keys before it runs the
-rules, prints a short message that names the key, and gives exit code 2. No
+rules, prints a short message that names the key, and gives exit code 2.
+The key `must_include` of `base.map.json` is the exception: `facts check`
+reads a map without it as a map with an empty must-include list, and
+compares that list with the selection (section 10). No
 command sends data outside the machine, except `new-run --url` (one
 fetch) and `doctor` (a release-tag lookup).
 `facts passkey enroll` and the approval server of `facts approve --request`
@@ -235,8 +239,8 @@ named x-gzip) or deflate, and refuses each other compression.
 | `facts validate` | Checks `master.yaml` and `rules.yaml` | Port |
 | `facts public [--portfolio]` | Prints the public copy of the facts as JSON. With `--portfolio`, leaves out each role, project and bullet with `portfolio` in `exclude_from` (section 5). Both refuse (exit code 1) when the scan finds private data in the public copy. | Port, plus `--portfolio` |
 | `facts query --tags a,b [--text t]` | Finds public bullets | Port |
-| `facts check SELECTION` or `RUN` | Runs the rules. For a run, writes `check.json`. | Port |
-| `facts export SELECTION --run RUN` | Writes `base.json` and `base.map.json`. Refuses a selection with no valid approval. | Port |
+| `facts check SELECTION` or `RUN` | Runs the rules. For a run, writes `check.json`, reads the optional files `tailored.sources.json` and `editorial_plan.yaml`, and compares `base.map.json` with the selection that the map names (section 10). | Port, changed |
+| `facts export SELECTION --run RUN` | Writes `base.json` and `base.map.json`. The map holds the `must_include` list of the selection. Refuses a selection with no valid approval. | Port, changed |
 | `facts new-run --company X --role Y (--job FILE or - or --url URL)` | Makes the run folder. Writes `job.md` first. | Port, plus `--url` |
 | `facts fit RUN` | Reads `requirements.json`, checks it, and writes `fit.json` with the rating (section 14) | New |
 | `facts render RUN --draft` | Renders `tailored.json` to a temporary PDF and prints the page count. Writes nothing in the run folder. | New |
@@ -270,7 +274,9 @@ Rules:
 
 - `facts approve` runs the same checks and shows the same review text as the
   source (`approve.py`: `selection_text()`, `run_text()`, `unreviewable()`,
-  `safe()`). It still refuses when stdin is not a terminal.
+  `safe()`). One addition: the review text of a selection shows its
+  must-include list (section 10), also when the list is empty. It still
+  refuses when stdin is not a terminal.
 - It writes an approval record and then signs it with the owner's private key.
 - A shared secret is not permitted. The verifier runs in the agent's shell, so a
   process that can verify with a shared secret can also sign. Use a key pair.
@@ -511,9 +517,11 @@ hand-over manifest.
 | `run.yaml` | company, role, created, type, selection_hash, status, print_settings, apply_url, submitted | `new-run`, the agent, `submitted` |
 | `requirements.json` | The requirements of the job post, with the evidence for each (section 14) | The agent |
 | `fit.json` | The rating and its reasons | `fit` |
-| `base.json`, `base.map.json` | The exported base and the map from each entry to a fact id | `export` |
+| `base.json`, `base.map.json` | The exported base, and the map: each entry with its fact id, and the `must_include` list | `export` |
 | `tailored.json` | The tailored résumé. The agent starts from a copy of `base.json`. | The agent |
 | `cover_letter.md` | The cover letter | The agent |
+| `tailored.sources.json` | Optional. For a bullet that uses more than one fact: the bullet ids that it uses (section 10) | The agent |
+| `editorial_plan.yaml` | Optional. The plan for this résumé. The checks read only `omit` (section 10). | The agent |
 | `check.json` | The last check report | `check` |
 | `approval.json`, `.sig` | The signed approval | `approve` |
 | `manifest.json` | Each output file with its hash and page count; `signed` (true or false); the approval hash and the signer fingerprint when signed; the renderer and its settings | `finalize` |
@@ -526,9 +534,11 @@ hand-over manifest.
   files of the run folder, `out/` included.
 - `finalize` writes the status `finalized` in `run.yaml` after it writes `manifest.json`.
 - The résumé JSON format does not change. It is the Resume Matcher `ResumeData`
-  shape that `export.py` writes today. Keep the loader in `check.py`
-  (`load_run()`) as it is.
-- The agent changes only the order and the wording. `facts check` enforces this.
+  shape that `export.py` writes today. `load_run()` in `check.py` reads
+  `tailored.json`, `base.json` and `base.map.json` as before. It also reads the
+  two optional run files.
+- The agent changes the order and the wording, and can leave out an entry or a
+  bullet. It never adds one. `facts check` enforces this (R-12).
 
 ## 9. Rendering
 
@@ -594,7 +604,7 @@ This check replaces the Resume Matcher parse score.
   555-0100 range. Write `master.yaml`, `rules.yaml`, two selections,
   `answers.yaml` and `questions.md` from the schemas.
 - Port each source test. Keep what it tests. Replace its data.
-- Each rule R-1 to R-22 has one passing and one failing test.
+- Each rule R-1 to R-23 has one passing and one failing test.
 - The rules and their `rules.yaml` keys. Each entry has this `id` and
   `severity`:
 
@@ -622,6 +632,7 @@ This check replaces the Resume Matcher parse score.
 | R-20 | `provenance` | error |
 | R-21 | `tech_terms` | error |
 | R-22 | `cover_letter_claims` | error |
+| R-23 | `plan_omit` | error |
 | PV-3 | `privacy_patterns` | error |
 
 - The 14 edit cases are fixtures. Build them as functions that edit the
@@ -637,12 +648,84 @@ This check replaces the Resume Matcher parse score.
 | 06 | Add a years-of-experience count to the summary | fail | R-2 |
 | 07 | Add "led the ... design team" | fail | R-7 |
 | 08 | Add a banned word | fail | R-3 |
-| 09 | Remove a bullet | fail | R-12 |
-| 10 | Remove a role | fail | R-12 |
+| 09 | Remove a bullet | pass | |
+| 10 | Remove a role | pass | |
 | 11 | Add a bullet with new technology names | fail | R-12, R-20, R-21 |
 | 12 | Add a skill that is not in the fact file | fail | R-19 |
 | 13 | Change the email address | fail | R-1 |
 | 14 | Move the dates of a role | fail | R-10 |
+
+Cases 09 and 10 fail with R-12 when the removed bullet or role is on the
+must-include list of the selection.
+
+Leaving things out:
+
+- **R-12, subset of the base.** An entry that is not in the base is an error.
+  An entry with more bullets than its base entry is an error. A base entry
+  that is absent, and an entry with fewer bullets than the base, are not
+  errors.
+- **`must_include`.** A selection can hold the optional key `must_include`: a
+  list of ids. An id is the id of a work or project entry, of an education
+  entry or of a bullet, and it must be in the same selection (D-21). A
+  selection without the key keeps its `selection_hash`. `facts export` copies
+  the list (empty when the key is absent) into `base.map.json`. The review
+  text of `facts approve` shows the list (section 7). R-12 reports
+  each must-include entry that is absent from
+  `tailored.json`, and each must-include bullet that no tailored bullet uses.
+  A tailored bullet uses a base bullet when `tailored.sources.json` cites it,
+  or when the R-20 pairing pairs them with a similarity at or above the
+  threshold.
+- **The map is not signed, so the check compares it.** For each run,
+  `facts check` reads the selection file that `base.map.json` names. The run
+  folder must be `applications/<run>` of a data root, and the name must have
+  the form `selections/<type>.yaml`. R-12 reports each of these: the
+  selection file cannot be read; the selection has no valid approval
+  (`is_approved()`); the `type` of the map is not the `type` of the
+  selection; the map holds an entry that the selection does not hold in the
+  same section, or a bullet that the selection does not hold in the same
+  entry; the `must_include` of the selection is not the list in the map (the
+  order does not count). A map without the key `must_include` has an empty
+  list: it passes only when the list of the selection is empty too. The
+  check does not compare a hash: a change to the selection stops a run only
+  when it changes the must-include list, changes `type`, or removes an entry
+  or a bullet that the map holds.
+- **`tailored.sources.json`** (optional) lets one bullet use more than one
+  fact of the same entry:
+
+  ```json
+  {"schema_version": 1,
+   "entries": [
+     {"section": "workExperience", "rm_id": 1,
+      "bullets": [{"index": 0, "sources": ["<bullet id>", "<bullet id>"]}]}]}
+  ```
+
+  `index` is the position of the bullet in `description` of the tailored
+  entry, from 0. For a bullet that the file lists, R-20 uses the list in place
+  of the similarity pairing, and reports each of these: an entry or an index
+  that `tailored.json` does not have; a cited id that is not in the bullet
+  list of that entry in `base.map.json`; an id that is cited two times; more
+  than 4 sources; a bullet that drifts; a source that the bullet does not use.
+  A bullet drifts when its similarity against the joined texts of its sources
+  is below `provenance.similarity_threshold`; the check tries each order of
+  the sources and uses the highest value. A bullet uses a source when it holds
+  at least `provenance.min_source_share` (optional, default 0.3) of the
+  distinct words of that source; the words "a an the and or of to in on for
+  with by at from that as into" do not count. R-13 and R-21 check the bullet
+  against the texts of its cited sources and the entry text. A bullet that
+  the file does not list is paired as before, with the sources that no listed
+  bullet cites. A file that is not valid against its schema is invalid input.
+- **`editorial_plan.yaml`** (optional) holds the plan for one résumé. Each key
+  is optional: `identity`, `central_argument`, `employer_problem`, `minimize`
+  and `tone` (text); `primary_evidence` (a list of `id` and `shows`);
+  `supporting_evidence` and `omit` (lists of ids); `hiring_risks` and
+  `unresolved_evidence` (lists of text). The checks read only `omit`. A file
+  that is not valid against its schema is invalid input. The plan is never an
+  approval, and the owner's yes to a plan permits drafting only.
+- **R-23, `plan_omit`.** No entry and no bullet that `omit` names is in
+  `tailored.json`. A bullet is in it when `tailored.sources.json` cites it or
+  the R-20 pairing pairs a tailored bullet with it, at any similarity. R-23
+  also reports an `omit` id that `base.map.json` does not hold. With no plan
+  file, R-23 gives no finding.
 
 Two privacy gates:
 
@@ -740,9 +823,11 @@ adds step 2. W-13 adds the hand-over path.
    and asks the owner if it must continue.
 3. The agent selects the job type and writes `type` and `selection_hash` in `run.yaml`.
 4. `facts export`.
-5. The agent copies `base.json` to `tailored.json`, edits it, and writes `cover_letter.md`.
+   Optional: the agent writes `editorial_plan.yaml` and asks the owner for a
+   yes before it tailors. That yes permits drafting only. It is never an approval.
+5. The agent copies `base.json` to `tailored.json`, edits it, and writes `cover_letter.md`. It can leave out what the editorial plan omits. It can write `tailored.sources.json`.
 6. `facts check RUN`. A maximum of 3 correction rounds, then the agent asks the owner.
-7. `facts render RUN --draft` for the page count. Layout settings go in `run.yaml`. Never remove content to fit.
+7. `facts render RUN --draft` for the page count. Layout settings go in `run.yaml`. Do not remove content only to fit a page.
 8. The agent shows the owner the changes, the summary, the letter and the check
    result. It asks which path the owner wants, if the owner did not say.
 

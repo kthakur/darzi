@@ -1,5 +1,41 @@
 # Changes
 
+## 0.7.0 (23 December 2026)
+
+A tailored résumé can leave things out, under control (#104). Rule R-12
+changed, rule R-20 changed and rule R-23 is new. No hash function and no
+record format of an approval changes. The résumé JSON format does not
+change. No new dependency.
+
+A data root must change one thing before it uses this release: `rules.yaml`
+needs the entry `plan_omit` (`id: R-23`, `severity: error`, a `reason`).
+Without it, `facts check` gives exit code 2.
+
+- R-12 is "subset of the base". An added entry or an added bullet is an
+  error. A removed entry or a removed bullet is not.
+- A selection can hold the optional key `must_include`: the ids of the
+  entries and bullets that each résumé of that type must keep. `facts export`
+  copies the list into `base.map.json`, the review text of `facts approve`
+  shows it, and R-12 reports a must-include item that is absent. A selection
+  with the key has a new hash and needs a new approval. A selection without
+  it keeps its approval.
+- `facts check` compares the `base.map.json` of each run with the approved
+  selection that the map names: the same `type`, the same must-include list,
+  and each entry and bullet of the map is in the selection. So each check of
+  a run needs the run in `applications/<run>` and a valid approval on its
+  selection. This applies to old runs too. The correction of a run that
+  fails: the owner runs `facts approve` on the selection, or run
+  `facts export` again.
+- The optional run file `tailored.sources.json` lets one bullet cite up to
+  4 bullets of the same entry. R-20 checks the citations; R-13 and R-21 check
+  the bullet against the cited texts. The optional value
+  `provenance.min_source_share` of `rules.yaml` (default 0.3) sets how much
+  of each cited source the bullet must use.
+- The optional run file `editorial_plan.yaml` and the new rule R-23
+  (`plan_omit`): an entry or a bullet that the plan omits must not appear.
+- The `apply` workflow text has the optional plan step and the new wording
+  for leaving things out.
+
 ## 0.6.0 (19 December 2026)
 
 Outlook for Mac archives as a mail source. The `path` of a mail source of

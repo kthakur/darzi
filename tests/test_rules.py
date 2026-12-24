@@ -48,7 +48,7 @@ def test_synthetic_rules_yaml_is_valid(
 
 def test_spec_rule_table_is_parsed() -> None:
     table = _spec_rule_table()
-    assert len([r for r in table if r.startswith("R-")]) == 22
+    assert len([r for r in table if r.startswith("R-")]) == 23
     assert "PV-3" in table
     assert all(keys for keys, _ in table.values())
 
